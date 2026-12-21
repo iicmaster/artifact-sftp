@@ -1,7 +1,7 @@
 # Artifact SFTP pre-provisioning boundary
 
 This is an internal ownership note, not an AI-agent workflow. Agents must use only
-`artifact_sftp.*` MCP tools and must never follow, reconstruct, or request a shell-based
+`artifact_sftp_*` MCP tools and must never follow, reconstruct, or request a shell-based
 configuration procedure.
 
 ## Environment owner responsibilities
@@ -29,10 +29,10 @@ Before an agent can publish, the MCP owner provisions and verifies the storage b
 
 ## Agent-visible contract
 
-An agent starts with `artifact_sftp.status`.
+An agent starts with `artifact_sftp_status`.
 
 - `ready: true` permits the requested MCP operation.
-- `ready: false` means the agent may call `artifact_sftp.setup` to receive a structured stop
+- `ready: false` means the agent may call `artifact_sftp_setup` to receive a structured stop
   boundary, then must stop. It must not collect a credential or look for another execution path.
 - The MCP server never sends configuration contents, host-key material, passwords, tokens, or
   private-key data back to an agent.

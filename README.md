@@ -25,8 +25,8 @@ skill you can invoke on its own.
 | **Structure** | summary first, architecture next, deep detail last; alerts and comparison tables where they earn their place | `artifact-curator` |
 | **Draw** | one diagram that survives a syntax check, or the smallest picture that makes the point | `visual-illustrator`, `show-me` |
 | **Audit** | five dimensions — prose, diagram syntax, structure, links, secrets. A leaked key or a dead link halts the publish | `artifact-audit` |
-| **Publish** | archived locally first, then uploaded, then byte-verified and probed for accidental exposure | `artifact_sftp.publish` |
-| **Keep** | every version stays under `docs/artifacts/`, and stale slugs get found later | `artifact_sftp.list`, `artifact-groom` |
+| **Publish** | archived locally first, then uploaded, then byte-verified and probed for accidental exposure | `artifact_sftp_publish` |
+| **Keep** | every version stays under `docs/artifacts/`, and stale slugs get found later | `artifact_sftp_list`, `artifact-groom` |
 
 ## What it does
 
@@ -88,7 +88,7 @@ and `.claude-plugin/` files are compatibility metadata for their current install
 plugin's MCP servers from a root `.mcp.json` or an `mcpServers` field in
 `.claude-plugin/plugin.json`, and reads neither the portable `mcp.json` nor
 `.codex-plugin/`. Without it the plugin installs and its skills load, but the host reports
-`0 plugin MCP servers` and every `artifact_sftp.*` tool is missing.
+`0 plugin MCP servers` and every `artifact_sftp_*` tool is missing.
 
 It is **not** a copy of `mcp.json`, because Claude Code is not an Agent Plugins host and
 supplies a different environment. Three differences are load-bearing:
@@ -126,7 +126,7 @@ The package includes a Claude Code compatibility [`.mcp.json`](.mcp.json) in add
 portable [mcp.json](mcp.json); the two have different host-variable contracts. The Claude entry
 uses its official persistent `${CLAUDE_PLUGIN_DATA}` location for the locked runtime, so a plugin
 update does not discard it. If the plugin looks installed but the host lists zero Artifact SFTP
-tools, reload/approve the host registration first; `artifact_sftp.status` cannot run until the MCP server
+tools, reload/approve the host registration first; `artifact_sftp_status` cannot run until the MCP server
 is discoverable. A conformant Agent Plugins host supplies the portable `PLUGIN_ROOT` and
 `PLUGIN_DATA` variables automatically; a host that omits either one has a plugin-launch problem,
 not an SFTP credential problem.
@@ -168,7 +168,7 @@ fallback.
 
 If a host reports that it cannot connect before any tools are listed, diagnose the launcher
 environment (plugin root, writable plugin data, `uv`, and the host's MCP process scope) using
-[docs/setup.md](docs/setup.md). If `artifact_sftp.status` is available but returns
+[docs/setup.md](docs/setup.md). If `artifact_sftp_status` is available but returns
 `ready: false`, the MCP server is connected. Use `verify_connection: true` on a fresh machine:
 it adds a bounded, no-write SFTP preflight using only the stored owner configuration. A result
 with `local_ready: true` and a failed `remote_connection` points to the SFTP boundary rather
@@ -180,37 +180,37 @@ filesystem access; enforce that stronger boundary in the AI host's tool or sandb
 
 The agent tool surface is deliberately small:
 
-- `artifact_sftp.status` checks readiness without writing configuration.
-- `artifact_sftp.setup` reports the pre-provisioning boundary. It never exposes a terminal
+- `artifact_sftp_status` checks readiness without writing configuration.
+- `artifact_sftp_setup` reports the pre-provisioning boundary. It never exposes a terminal
   command or collects a password, Cloudflare token, or private key.
-- `artifact_sftp.publish` accepts a regular project-local `.html`/`.htm` file. It is
+- `artifact_sftp_publish` accepts a regular project-local `.html`/`.htm` file. It is
   private by default and requires `confirm=true`; public publishing also requires
   `confirm_public=true`. It deliberately has no `--force` or `--allow-sensitive` escape
   hatch.
-- `artifact_sftp.unpublish` removes a published HTML artifact from the remote SFTP host by slug.
+- `artifact_sftp_unpublish` removes a published HTML artifact from the remote SFTP host by slug.
   Requires `confirm=true` (and `confirm_public=true` for public artifacts). Local archives
   under `docs/artifacts/` are strictly retained.
-- `artifact_sftp.read` resolves a canonical URL, `read-back:` line, or local archive path
+- `artifact_sftp_read` resolves a canonical URL, `read-back:` line, or local archive path
   and returns a bounded local excerpt. It never WebFetches a private viewer URL; returned
   HTML is marked untrusted and is not a rendering verdict.
-- `artifact_sftp.list` lists local artifact archives and discovered workspace HTML drafts in a project
+- `artifact_sftp_list` lists local artifact archives and discovered workspace HTML drafts in a project
   (Local-First) for auditing and grooming.
 
 ## Agent workflow
 
-Call `artifact_sftp.status` with `verify_connection: true` before a first real publish.
+Call `artifact_sftp_status` with `verify_connection: true` before a first real publish.
 A ready result has `agent_action: "continue"`; a not-ready result has `agent_action: "stop"`.
 `local_ready: false` means the owner-side configuration/dependency boundary needs repair;
 `local_ready: true` plus a failed remote preflight means the SFTP boundary needs repair. When
 ready, call
-`artifact_sftp.publish` only after the required confirmation. The default is private; public
+`artifact_sftp_publish` only after the required confirmation. The default is private; public
 visibility needs a separate confirmation. The MCP server refuses to publish unless it first
 writes the stamped bytes to `docs/artifacts/<tool>/<visibility>/<slug>/`.
 
-When setup is not ready, call `artifact_sftp.setup` only to receive its structured boundary,
+When setup is not ready, call `artifact_sftp_setup` only to receive its structured boundary,
 then stop. Do not ask an agent to inspect or paste the config, run a bundled setup script,
 install a dependency, or try direct SFTP/HTTP. The environment owner repairs the boundary and
-the agent re-runs `artifact_sftp.status` through MCP.
+the agent re-runs `artifact_sftp_status` through MCP.
 
 The local layout mirrors the remote artifact identity:
 
@@ -233,7 +233,7 @@ page language and the footer time.
 
 A private artifact's URL is a *viewer* link, not a fetchable resource: the Cloudflare
 Zero Trust gate blocks even the publishing account from reading it over HTTP.
-Use `artifact_sftp.read` whenever an agent is asked to open, inspect, verify, or summarize an
+Use `artifact_sftp_read` whenever an agent is asked to open, inspect, verify, or summarize an
 artifact URL. It resolves the local archive before reading it, so an agent that just published
 the file must not stop at an HTTP access error. Read an artifact from the local archive instead:
 

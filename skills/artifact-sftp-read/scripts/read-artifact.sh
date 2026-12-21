@@ -6,7 +6,7 @@ set -euo pipefail
 umask 077
 
 if [ "${ARTIFACT_SFTP_MCP_CALL:-}" != '1' ]; then
-  printf '%s\n' 'artifact-sftp-read: resolver is internal to Artifact SFTP MCP; AI agents must use artifact_sftp.read.' >&2
+  printf '%s\n' 'artifact-sftp-read: resolver is internal to Artifact SFTP MCP; AI agents must use artifact_sftp_read.' >&2
   exit 10
 fi
 

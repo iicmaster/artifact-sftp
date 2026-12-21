@@ -58,7 +58,7 @@ Archify uses a typed JSON Intermediate Representation (IR) to compile determinis
 
 4. **Pre-flight Audit & SFTP Publish**:
    - Audit with `artifact-audit` to guarantee Thai `line-height >= 1.5` and Sarabun font injection.
-   - Publish securely via `artifact_sftp.publish`.
+   - Publish securely via `artifact_sftp_publish`.
 
 ---
 

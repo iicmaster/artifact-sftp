@@ -63,7 +63,7 @@ def require_mcp_call():
     """Keep this transport internal to the Artifact SFTP MCP adapter."""
     if os.environ.get("ARTIFACT_SFTP_MCP_CALL") != "1":
         print(
-            "s3_helper.py is internal to Artifact SFTP MCP; AI agents must use artifact_sftp.* tools.",
+            "s3_helper.py is internal to Artifact SFTP MCP; AI agents must use artifact_sftp_* tools.",
             file=sys.stderr,
         )
         raise SystemExit(10)

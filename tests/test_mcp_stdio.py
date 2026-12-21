@@ -57,11 +57,11 @@ class ArtifactSftpMcpStdioTests(unittest.IsolatedAsyncioTestCase):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     status = await session.call_tool(
-                        "artifact_sftp.status",
+                        "artifact_sftp_status",
                         {"verify_connection": True},
                     )
                     boundary = await session.call_tool(
-                        "artifact_sftp.setup",
+                        "artifact_sftp_setup",
                         {"verify_connection": True},
                     )
 
@@ -181,22 +181,22 @@ printf '403'
                     listing = await session.list_tools()
                     names = {tool.name for tool in listing.tools}
                     setup_status = await session.call_tool(
-                        "artifact_sftp.status",
+                        "artifact_sftp_status",
                         {"verify_connection": True},
                     )
                     setup = await session.call_tool(
-                        "artifact_sftp.setup",
+                        "artifact_sftp_setup",
                         {"verify_connection": True},
                     )
                     response = await session.call_tool(
-                        "artifact_sftp.read",
+                        "artifact_sftp_read",
                         {
                             "project_path": str(project),
                             "reference": "https://artifacts.example/codex/private/stdio-smoke/",
                         },
                     )
                     dry_run = await session.call_tool(
-                        "artifact_sftp.publish",
+                        "artifact_sftp_publish",
                         {
                             "project_path": str(project),
                             "source_path": str(source),
@@ -206,7 +206,7 @@ printf '403'
                         },
                     )
                     published = await session.call_tool(
-                        "artifact_sftp.publish",
+                        "artifact_sftp_publish",
                         {
                             "project_path": str(project),
                             "source_path": str(source),
@@ -216,7 +216,7 @@ printf '403'
                         },
                     )
                     unpublished = await session.call_tool(
-                        "artifact_sftp.unpublish",
+                        "artifact_sftp_unpublish",
                         {
                             "project_path": str(project),
                             "slug": "confirmed-smoke",
@@ -230,11 +230,14 @@ printf '403'
                     published_html = published_archive.read_text(encoding="utf-8")
                     uploaded_html = (home / "last-put.html").read_text(encoding="utf-8")
 
-        self.assertIn("artifact_sftp.publish", names)
-        self.assertIn("artifact_sftp.unpublish", names)
-        self.assertIn("artifact_sftp.read", names)
-        self.assertIn("artifact_sftp.list", names)
-        self.assertIn("artifact_sftp.status", names)
+        self.assertIn("artifact_sftp_publish", names)
+        self.assertIn("artifact_sftp_unpublish", names)
+        self.assertIn("artifact_sftp_read", names)
+        self.assertIn("artifact_sftp_list", names)
+        self.assertIn("artifact_sftp_status", names)
+        self.assertIn("artifact_sftp_setup", names)
+        for name in names:
+            self.assertRegex(name, r"^[a-zA-Z0-9_-]{1,64}$")
         self.assertFalse(setup_status.is_error)
         setup_status_result = setup_status.structured_content["result"]
         self.assertTrue(setup_status_result["ready"])

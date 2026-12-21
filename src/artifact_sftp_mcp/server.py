@@ -42,10 +42,10 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         version=_package_version("artifact-sftp-mcp"),
         description="MCP-only AI-agent publishing and local read-back for HTML artifacts through an existing pinned SFTP configuration.",
         instructions=(
-            "This is the only Artifact SFTP execution surface for AI agents. Use artifact_sftp.status before a first "
+            "This is the only Artifact SFTP execution surface for AI agents. Use artifact_sftp_status before a first "
             "publish; pass verify_connection=true when a no-write remote preflight is required. If the server is "
             "not ready, stop rather than invoking a direct setup script. Private URLs "
-            "are viewer links, not read sources: call artifact_sftp.read on the local read-back reference instead. "
+            "are viewer links, not read sources: call artifact_sftp_read on the local read-back reference instead. "
             "Never put credentials, tokens, or private-key contents in tool arguments. Publishing is private "
             "by default and always requires confirm=true; the calling skill may hold standing approval for "
             "that private path, granted in advance by the repository owner. Public publishing additionally "
@@ -54,7 +54,7 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
     )
 
     @server.tool(
-        name="artifact_sftp.status",
+        name="artifact_sftp_status",
         title="Check Artifact SFTP setup",
         description=(
             "Read local Artifact SFTP readiness without changing configuration. Set verify_connection=true "
@@ -69,7 +69,7 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         return _tool_result(adapter.setup_status(verify_connection=verify_connection))  # type: ignore[return-value]
 
     @server.tool(
-        name="artifact_sftp.setup",
+        name="artifact_sftp_setup",
         title="Check the Artifact SFTP provisioning boundary",
         description=(
             "Report whether pre-provisioned configuration is required. This MCP-only tool never exposes "
@@ -82,7 +82,7 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         return _tool_result(adapter.setup_instructions(verify_connection=verify_connection))  # type: ignore[return-value]
 
     @server.tool(
-        name="artifact_sftp.publish",
+        name="artifact_sftp_publish",
         title="Publish an Artifact SFTP HTML file",
         description=(
             "Publish one regular .html/.htm file within an absolute project_path. "
@@ -119,7 +119,7 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         )  # type: ignore[return-value]
 
     @server.tool(
-        name="artifact_sftp.unpublish",
+        name="artifact_sftp_unpublish",
         title="Unpublish an Artifact SFTP slug",
         description=(
             "Remove a published HTML artifact from the remote SFTP host by slug. "
@@ -152,7 +152,7 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         )  # type: ignore[return-value]
 
     @server.tool(
-        name="artifact_sftp.read",
+        name="artifact_sftp_read",
         title="Read an Artifact SFTP archive (Local-First with Remote SFTP Fallback)",
         description=(
             "Resolve a canonical URL, read-back line, or archive path to local archive (Tier 1) or securely fetch and cache via remote SFTP (Tier 2). "
@@ -176,7 +176,7 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         )  # type: ignore[return-value]
 
     @server.tool(
-        name="artifact_sftp.list",
+        name="artifact_sftp_list",
         title="List local Artifact SFTP archives and HTML drafts",
         description=(
             "List local artifact archives and HTML drafts in a project (Local-First). "

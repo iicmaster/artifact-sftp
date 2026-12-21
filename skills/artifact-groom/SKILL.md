@@ -1,25 +1,25 @@
 ---
 name: artifact-groom
-description: Audit, inspect, modernize, and groom HTML/Markdown artifacts across the project (Local-First). Evaluates quality against the DocCraft suite (thai-prose-craft, artifact-curator, visual-illustrator, doc-synchronizer), refactors sources, and publishes updated versions via artifact_sftp.publish. ใช้เมื่อต้องการตรวจสุขภาพ สังคายนา ปรับปรุงคุณภาพ และ publish artifact ทั้งหมดในโปรเจกต์
+description: Audit, inspect, modernize, and groom HTML/Markdown artifacts across the project (Local-First). Evaluates quality against the DocCraft suite (thai-prose-craft, artifact-curator, visual-illustrator, doc-synchronizer), refactors sources, and publishes updated versions via artifact_sftp_publish. ใช้เมื่อต้องการตรวจสุขภาพ สังคายนา ปรับปรุงคุณภาพ และ publish artifact ทั้งหมดในโปรเจกต์
 ---
 
 # Artifact Grooming & Modernization Suite (Local-First)
 
 The `artifact-groom` skill is an MCP-only workflow that audits, inspects, modernizes, and curates HTML and Markdown artifacts in a project.
-It discovers the local custody record (`docs/artifacts/`) and workspace HTML files through `artifact_sftp.list`,
+It discovers the local custody record (`docs/artifacts/`) and workspace HTML files through `artifact_sftp_list`,
 diagnoses artifact quality using the specialized DocCraft suite (`thai-prose-craft`, `artifact-curator`, `visual-illustrator`, `doc-synchronizer`),
-refactors candidate sources, and seamlessly publishes upgraded versioned snapshots via `artifact_sftp.publish`.
+refactors candidate sources, and seamlessly publishes upgraded versioned snapshots via `artifact_sftp_publish`.
 
 ## Mandatory Routing & Invariants
 
-1. **MCP-only routing:** Use only `artifact_sftp.*` MCP tools (`artifact_sftp.list`, `artifact_sftp.publish`, `artifact_sftp.unpublish`, `artifact_sftp.read`).
-2. **Local-First Invariant:** Always begin by discovering local custody in `docs/artifacts/` and workspace drafts with `artifact_sftp.list`.
+1. **MCP-only routing:** Use only `artifact_sftp_*` MCP tools (`artifact_sftp_list`, `artifact_sftp_publish`, `artifact_sftp_unpublish`, `artifact_sftp_read`).
+2. **Local-First Invariant:** Always begin by discovering local custody in `docs/artifacts/` and workspace drafts with `artifact_sftp_list`.
 3. **Mandatory Audit Hard Gate (`artifact-audit` — CANNOT BYPASS):** The AI agent **MUST** execute Stage 2 (`artifact-audit`) and render the 5-dimension quality matrix for discovered artifacts before presenting modernization proposals. Publishing upgraded versions strictly requires a 🟢 **PASS** (or 🟡 **WARN**) pre-flight gate clearance in Stage 5.
 4. **Workspace Source Custody:** Apply modernizations to local workspace source documents before publishing so project version control (Git) retains full change provenance.
 5. **Interactive Consent:** Never publish updates or destructive unpublishes without explicit user review and confirmation.
    - For `private` visibility updates/unpublishes: requires `confirm=true`.
    - For `public` visibility updates/unpublishes: requires BOTH `confirm=true` and `confirm_public=true`.
-6. **No Redundant Verification:** `artifact_sftp.publish` executes internal hash matching, SFTP verification, and privacy probing automatically. Do NOT execute follow-up `artifact_sftp.read` or browser fetch calls after publishing.
+6. **No Redundant Verification:** `artifact_sftp_publish` executes internal hash matching, SFTP verification, and privacy probing automatically. Do NOT execute follow-up `artifact_sftp_read` or browser fetch calls after publishing.
 
 ---
 
@@ -27,18 +27,18 @@ refactors candidate sources, and seamlessly publishes upgraded versioned snapsho
 
 ```mermaid
 flowchart LR
-    A["1. Inventory Discovery\n(artifact_sftp.list)"] --> B["2. Quality & Health Audit\n(DocCraft Matrix)"]
+    A["1. Inventory Discovery\n(artifact_sftp_list)"] --> B["2. Quality & Health Audit\n(DocCraft Matrix)"]
     B --> C["3. Modernization Proposal\n(Present Action Plan)"]
     C --> D["4. Refactor with Skills\n(Prose/Visual/Layout)"]
     D --> E["5. Review & Confirm\n(Diff / Preview)"]
-    E --> F["6. Publish & Archive\n(artifact_sftp.publish)"]
+    E --> F["6. Publish & Archive\n(artifact_sftp_publish)"]
 ```
 
 ---
 
 ### Stage 1: Inventory Discovery via MCP
 
-Call `artifact_sftp.list` with `project_path` (optional `tool`, `visibility`, and `limit`):
+Call `artifact_sftp_list` with `project_path` (optional `tool`, `visibility`, and `limit`):
 
 ```json
 {
@@ -64,7 +64,7 @@ Run `artifact-audit` on discovered artifacts and local drafts to evaluate both *
 | **Fresh / Synced** | 🟢 | Normalized source matches latest snapshot | Evaluate for Modernization |
 | **Stale / Outdated** | 🟡 | Source HTML has newer edits or different normalized content | Modernize & Publish new version |
 | **Unlinked Source** | ⚪ | Source filename differs from slug; provenance unconfirmed | Prompt user for source path |
-| **Orphaned / Ephemeral**| 🔴 | Source deleted or slug matches test prefixes (`test-*`, `tmp-*`) | Propose `artifact_sftp.unpublish` |
+| **Orphaned / Ephemeral**| 🔴 | Source deleted or slug matches test prefixes (`test-*`, `tmp-*`) | Propose `artifact_sftp_unpublish` |
 | **Local Draft** | 📝 | Workspace HTML exists without published archive | Modernize & Initial Publish |
 
 #### 2. Specialized Skill Diagnostic Checklist
@@ -131,7 +131,7 @@ Proceed with publish? (y/n)
 
 ---
 
-### Stage 6: Publish & Archive (`artifact_sftp.publish`)
+### Stage 6: Publish & Archive (`artifact_sftp_publish`)
 
 Once confirmed, execute publication via MCP:
 

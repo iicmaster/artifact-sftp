@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import tempfile
 import unittest
@@ -102,48 +103,50 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             set(tools),
             {
-                "artifact_sftp.status",
-                "artifact_sftp.setup",
-                "artifact_sftp.publish",
-                "artifact_sftp.unpublish",
-                "artifact_sftp.read",
-                "artifact_sftp.list",
+                "artifact_sftp_status",
+                "artifact_sftp_setup",
+                "artifact_sftp_publish",
+                "artifact_sftp_unpublish",
+                "artifact_sftp_read",
+                "artifact_sftp_list",
             },
         )
-        publish_properties = tools["artifact_sftp.publish"].input_schema["properties"]
+        publish_properties = tools["artifact_sftp_publish"].input_schema["properties"]
         self.assertNotIn("allow_sensitive", publish_properties)
         self.assertNotIn("force", publish_properties)
         self.assertNotIn("password", publish_properties)
         self.assertNotIn("secret", publish_properties)
-        unpublish_properties = tools["artifact_sftp.unpublish"].input_schema["properties"]
+        unpublish_properties = tools["artifact_sftp_unpublish"].input_schema["properties"]
         self.assertNotIn("force", unpublish_properties)
         self.assertNotIn("password", unpublish_properties)
-        self.assertTrue(tools["artifact_sftp.unpublish"].annotations.destructive_hint)
-        self.assertNotIn("reconfigure", tools["artifact_sftp.setup"].input_schema["properties"])
-        self.assertIn("verify_connection", tools["artifact_sftp.status"].input_schema["properties"])
-        self.assertIn("verify_connection", tools["artifact_sftp.setup"].input_schema["properties"])
+        self.assertTrue(tools["artifact_sftp_unpublish"].annotations.destructive_hint)
+        self.assertNotIn("reconfigure", tools["artifact_sftp_setup"].input_schema["properties"])
+        self.assertIn("verify_connection", tools["artifact_sftp_status"].input_schema["properties"])
+        self.assertIn("verify_connection", tools["artifact_sftp_setup"].input_schema["properties"])
         self.assertEqual(
-            tools["artifact_sftp.status"].input_schema["properties"]["verify_connection"]["type"],
+            tools["artifact_sftp_status"].input_schema["properties"]["verify_connection"]["type"],
             "boolean",
         )
         self.assertEqual(
-            tools["artifact_sftp.setup"].input_schema["properties"]["verify_connection"]["type"],
+            tools["artifact_sftp_setup"].input_schema["properties"]["verify_connection"]["type"],
             "boolean",
         )
-        self.assertTrue(tools["artifact_sftp.read"].annotations.read_only_hint)
-        self.assertTrue(tools["artifact_sftp.list"].annotations.read_only_hint)
-        self.assertTrue(tools["artifact_sftp.publish"].annotations.open_world_hint)
-        self.assertTrue(tools["artifact_sftp.unpublish"].annotations.open_world_hint)
-        self.assertTrue(tools["artifact_sftp.status"].annotations.open_world_hint)
-        self.assertTrue(tools["artifact_sftp.setup"].annotations.open_world_hint)
+        self.assertTrue(tools["artifact_sftp_read"].annotations.read_only_hint)
+        self.assertTrue(tools["artifact_sftp_list"].annotations.read_only_hint)
+        self.assertTrue(tools["artifact_sftp_publish"].annotations.open_world_hint)
+        self.assertTrue(tools["artifact_sftp_unpublish"].annotations.open_world_hint)
+        self.assertTrue(tools["artifact_sftp_status"].annotations.open_world_hint)
+        self.assertTrue(tools["artifact_sftp_setup"].annotations.open_world_hint)
 
-    async def test_tool_names_fit_the_64_char_limit_as_exposed_by_claude_code(self) -> None:
+    async def test_tool_names_satisfy_host_identifier_and_length_rules(self) -> None:
+        # Antigravity validates exposed names as ``mcp_<serverName>_<tool>``
+        # against ``^[a-zA-Z0-9_-]{1,64}$`` verbatim (dots are rejected).
         # Claude Code exposes plugin MCP tools as
-        # ``mcp__plugin_<plugin>_<server>__<tool>`` with ``.`` turned into ``_``.
-        # OpenAI-style model APIs reject tool names over 64 characters
-        # ("name must be at most 64 characters, got 67"), so one long name makes
-        # every request of a gateway-routed session fail with HTTP 400.
-        prefix = "mcp__plugin_artifact-sftp_artifact-sftp__"
+        # ``mcp__plugin_<plugin>_<server>__<tool>`` (<= 64 chars for OpenAI-style
+        # model gateways).
+        valid_re = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+        antigravity_prefix = "mcp_artifact-sftp_artifact-sftp_"
+        claude_prefix = "mcp__plugin_artifact-sftp_artifact-sftp__"
         with tempfile.TemporaryDirectory() as temp:
             project, _, _, _ = make_project(Path(temp))
             server = build_server(
@@ -153,12 +156,16 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
                 listing = await client.list_tools()
 
         self.assertTrue(listing.tools)
-        too_long = {
-            exposed: len(exposed)
-            for exposed in (prefix + tool.name.replace(".", "_") for tool in listing.tools)
-            if len(exposed) > 64
-        }
-        self.assertEqual(too_long, {})
+        invalid = []
+        for tool in listing.tools:
+            for candidate in (
+                tool.name,
+                antigravity_prefix + tool.name,
+                claude_prefix + tool.name,
+            ):
+                if not valid_re.fullmatch(candidate):
+                    invalid.append((candidate, len(candidate)))
+        self.assertEqual(invalid, [])
 
     async def test_publish_requires_confirmation_without_starting_a_subprocess(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -167,7 +174,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.publish",
+                "artifact_sftp_publish",
                 {
                     "project_path": str(project),
                     "source_path": str(source),
@@ -187,7 +194,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.publish",
+                "artifact_sftp_publish",
                 {
                     "project_path": str(project),
                     "source_path": str(source),
@@ -219,7 +226,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.publish",
+                "artifact_sftp_publish",
                 {
                     "project_path": str(project),
                     "source_path": "report.html",
@@ -264,7 +271,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.publish",
+                "artifact_sftp_publish",
                 {
                     "project_path": str(project),
                     "source_path": "report.html",
@@ -290,7 +297,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.publish",
+                "artifact_sftp_publish",
                 {
                     "project_path": str(project),
                     "source_path": str(source),
@@ -313,7 +320,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.publish",
+                "artifact_sftp_publish",
                 {
                     "project_path": str(project),
                     "source_path": str(source),
@@ -341,7 +348,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
                 server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
                 response = await self.call(
                     server,
-                    "artifact_sftp.publish",
+                    "artifact_sftp_publish",
                     {
                         "project_path": str(project),
                         "source_path": str(source),
@@ -361,7 +368,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.unpublish",
+                "artifact_sftp_unpublish",
                 {
                     "project_path": str(project),
                     "slug": "report",
@@ -387,7 +394,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(), start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.list",
+                "artifact_sftp_list",
                 {"project_path": str(project)},
             )
 
@@ -411,7 +418,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.publish",
+                "artifact_sftp_publish",
                 {
                     "project_path": str(project),
                     "source_path": str(source),
@@ -433,7 +440,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.read",
+                "artifact_sftp_read",
                 {
                     "project_path": str(project),
                     "reference": "https://artifacts.example/codex/private/report/",
@@ -465,7 +472,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
                 server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
                 response = await self.call(
                     server,
-                    "artifact_sftp.read",
+                    "artifact_sftp_read",
                     {
                         "project_path": str(project),
                         "reference": "https://artifacts.example/codex/private/remote-doc/",
@@ -496,7 +503,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
                 server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
                 response = await self.call(
                     server,
-                    "artifact_sftp.read",
+                    "artifact_sftp_read",
                     {
                         "project_path": str(project),
                         "reference": "https://artifacts.example/codex/private/remote-doc/",
@@ -535,7 +542,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
                 server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
                 response = await self.call(
                     server,
-                    "artifact_sftp.publish",
+                    "artifact_sftp_publish",
                     {
                         "project_path": str(project),
                         "source_path": str(source),
@@ -556,7 +563,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.read",
+                "artifact_sftp_read",
                 {
                     "project_path": str(project),
                     "reference": "https://artifacts.example/codex/private/report/",
@@ -579,8 +586,8 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             )
             fake = FakeRunner(not_ready, not_ready)
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
-            status = await self.call(server, "artifact_sftp.status", {})
-            setup = await self.call(server, "artifact_sftp.setup", {})
+            status = await self.call(server, "artifact_sftp_status", {})
+            setup = await self.call(server, "artifact_sftp_setup", {})
 
         self.assertFalse(status.is_error)
         status_result = status.structured_content["result"]
@@ -617,7 +624,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             )
             fake = FakeRunner(not_ready)
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
-            response = await self.call(server, "artifact_sftp.status", {})
+            response = await self.call(server, "artifact_sftp_status", {})
 
         self.assertFalse(response.is_error)
         result = response.structured_content["result"]
@@ -652,7 +659,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             )
             fake = FakeRunner(ready)
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
-            response = await self.call(server, "artifact_sftp.status", {})
+            response = await self.call(server, "artifact_sftp_status", {})
 
         result = response.structured_content["result"]
         self.assertFalse(response.is_error)
@@ -773,7 +780,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.status",
+                "artifact_sftp_status",
                 {"verify_connection": True},
             )
 
@@ -801,7 +808,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             )
             fake = FakeRunner(local_not_ready)
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
-            response = await self.call(server, "artifact_sftp.status", {})
+            response = await self.call(server, "artifact_sftp_status", {})
 
         self.assertFalse(response.is_error)
         result = response.structured_content["result"]
@@ -818,7 +825,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.unpublish",
+                "artifact_sftp_unpublish",
                 {
                     "project_path": str(project),
                     "slug": "report",
@@ -837,7 +844,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.unpublish",
+                "artifact_sftp_unpublish",
                 {
                     "project_path": str(project),
                     "slug": "report",
@@ -861,7 +868,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.unpublish",
+                "artifact_sftp_unpublish",
                 {
                     "project_path": str(project),
                     "slug": "report",
@@ -888,7 +895,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.unpublish",
+                "artifact_sftp_unpublish",
                 {
                     "project_path": str(project),
                     "slug": "report",
@@ -912,7 +919,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(), start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.list",
+                "artifact_sftp_list",
                 {"project_path": str(project)},
             )
 
@@ -940,7 +947,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(), start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.list",
+                "artifact_sftp_list",
                 {"project_path": str(project), "tool": "openclaw", "visibility": "public"},
             )
 
@@ -966,7 +973,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(), start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.list",
+                "artifact_sftp_list",
                 {"project_path": str(project)},
             )
 
@@ -984,7 +991,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(), start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.list",
+                "artifact_sftp_list",
                 {"project_path": str(project), "limit": 3},
             )
 
@@ -1007,7 +1014,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(), start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.list",
+                "artifact_sftp_list",
                 {"project_path": str(project)},
             )
 
@@ -1029,7 +1036,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
             server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(), start_cwd=project))
             response = await self.call(
                 server,
-                "artifact_sftp.list",
+                "artifact_sftp_list",
                 {"project_path": str(project)},
             )
 

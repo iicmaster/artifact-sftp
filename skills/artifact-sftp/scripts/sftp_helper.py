@@ -33,7 +33,7 @@ def require_mcp_call():
 
     if os.environ.get("ARTIFACT_SFTP_MCP_CALL") != "1":
         print(
-            "sftp_helper.py is internal to Artifact SFTP MCP; AI agents must use artifact_sftp.* tools.",
+            "sftp_helper.py is internal to Artifact SFTP MCP; AI agents must use artifact_sftp_* tools.",
             file=sys.stderr,
         )
         raise SystemExit(10)

@@ -10,7 +10,7 @@ environment owner. It separates **Configuration Structure** (automated/public) f
 (user-only).
 
 Host discoverability and configuration readiness are separate. If the host does not list
-`artifact_sftp.status` at all, report `artifact_sftp MCP is not available` and stop; do not
+`artifact_sftp_status` at all, report `artifact_sftp MCP is not available` and stop; do not
 infer that SFTP configuration is missing. The environment owner must repair the host/plugin
 registration (the package includes a Claude Code root `.mcp.json` compatibility entry) before
 an agent can call this skill.
@@ -18,7 +18,7 @@ an agent can call this skill.
 ## Mandatory routing
 
 1. On a fresh machine or before the first real publish in a session, call
-   `artifact_sftp.status` with `verify_connection: true`.
+   `artifact_sftp_status` with `verify_connection: true`.
 2. If `ready: true`, report only the safe readiness fields and continue with the requested MCP
    operation. This proves the local prerequisites and a bounded, no-write SFTP preflight;
    it does not publish, change configuration, create an artifact archive, or change remote
@@ -45,7 +45,7 @@ an agent can call this skill.
    - Do NOT force the user to execute manual interactive setup wizards or terminal question loops.
    - Do NOT ask for, receive, or relay passwords, private keys, or secrets in chat.
 4. If `local_ready: true` but `ready: false`, the stored configuration exists but the requested
-   no-write SFTP preflight failed. Call `artifact_sftp.setup` with
+   no-write SFTP preflight failed. Call `artifact_sftp_setup` with
    `verify_connection: true`, preserve only its safe error code, and stop.
 5. If either MCP tool is unavailable, report `artifact_sftp MCP is not available` and stop.
 

@@ -2,7 +2,7 @@
 
 Artifact SFTP is MCP-only for AI agents.
 
-- Use only the `artifact_sftp.*` MCP tools for setup status, publishing, and
+- Use only the `artifact_sftp_*` MCP tools for setup status, publishing, and
   read-back.
 - Never execute, source, or wrap files under `skills/**/scripts/` for an
   Artifact SFTP operation. Those files are internal implementation invoked by

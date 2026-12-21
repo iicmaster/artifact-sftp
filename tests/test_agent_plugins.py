@@ -34,10 +34,10 @@ SKILL_FIELDS = {
 }
 MCP_SERVER_FIELDS = {"type", "command", "cwd", "env"}
 MCP_ONLY_SKILLS = {
-    "artifact-sftp": "artifact_sftp.publish",
-    "artifact-sftp-read": "artifact_sftp.read",
-    "artifact-sftp-setup": "artifact_sftp.status",
-    "artifact-groom": "artifact_sftp.list",
+    "artifact-sftp": "artifact_sftp_publish",
+    "artifact-sftp-read": "artifact_sftp_read",
+    "artifact-sftp-setup": "artifact_sftp_status",
+    "artifact-groom": "artifact_sftp_list",
 }
 INTERNAL_SCRIPT_NAMES = {"publish.sh", "read-artifact.sh", "setup.sh", "setup-wizard.sh"}
 PLUGIN_NAME_RE = re.compile(r"^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
@@ -218,7 +218,7 @@ def check_mcp_only_agent_routing() -> None:
     if policy_path.is_symlink() or not policy_path.is_file():
         fail("root AGENTS.md must be a regular MCP-only agent policy")
     policy = policy_path.read_text(encoding="utf-8")
-    if "MCP-only" not in policy or "artifact_sftp.*" not in policy:
+    if "MCP-only" not in policy or "artifact_sftp_*" not in policy:
         fail("root AGENTS.md must require artifact_sftp MCP-only routing")
 
     for skill_name, required_tool in MCP_ONLY_SKILLS.items():
