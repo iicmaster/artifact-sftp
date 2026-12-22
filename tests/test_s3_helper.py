@@ -343,6 +343,247 @@ class S3HelperTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 4)
         self.assertIn("safety ceiling", stderr.getvalue())
 
+    def test_upload_with_dash_skips_snapshot_object(self) -> None:
+        """Passing '-' as versioned_name uploads index.html only."""
+        uploaded_keys = []
+
+        def mock_urlopen(req, timeout=30):
+            uploaded_keys.append(urllib.parse.unquote(req.full_url))
+            return fake_response()
+
+        with tempfile.TemporaryDirectory() as temp:
+            local = Path(temp) / "artifact.html"
+            local.write_bytes(b"<html></html>")
+            config_file = Path(temp) / "config"
+            config_file.write_text(
+                "\n".join(f"{key}={value}" for key, value in CONFIG.items()) + "\n",
+                encoding="utf-8",
+            )
+            with unittest.mock.patch.object(s3_helper, "CONFIG", str(config_file)), \
+                 unittest.mock.patch.object(sys, "argv", [
+                     "s3_helper.py", "upload", str(local), "codex/private/slug", "-", "private",
+                 ]), \
+                 unittest.mock.patch.dict(os.environ, {"ARTIFACT_SFTP_MCP_CALL": "1"}), \
+                 unittest.mock.patch.object(urllib.request, "urlopen", side_effect=mock_urlopen):
+                s3_helper.main()
+
+        self.assertEqual(len(uploaded_keys), 1)
+        self.assertTrue(uploaded_keys[0].endswith("/codex/private/slug/index.html"))
+
+    def test_get_bundle_returns_etag_and_distinguishes_404_from_error(self) -> None:
+        """get_bundle prints etag:<val> on 200, exits 1 on 404, and exits 4 on 500."""
+        with tempfile.TemporaryDirectory() as temp:
+            config_file = Path(temp) / "config"
+            config_file.write_text(
+                "\n".join(f"{key}={value}" for key, value in CONFIG.items()) + "\n",
+                encoding="utf-8",
+            )
+            out_file = Path(temp) / "history.bundle"
+            resp = fake_response(b"bundle-bytes")
+            resp.headers = {"ETag": '"abc123"'}
+            stdout = io.StringIO()
+            with unittest.mock.patch.object(s3_helper, "CONFIG", str(config_file)), \
+                 unittest.mock.patch.object(sys, "argv", [
+                     "s3_helper.py", "get_bundle", "_history/codex/private/slug.bundle", str(out_file),
+                 ]), \
+                 unittest.mock.patch.dict(os.environ, {"ARTIFACT_SFTP_MCP_CALL": "1"}), \
+                 unittest.mock.patch.object(urllib.request, "urlopen", return_value=resp), \
+                 contextlib.redirect_stdout(stdout):
+                s3_helper.main()
+            self.assertEqual(out_file.read_bytes(), b"bundle-bytes")
+            self.assertEqual(stdout.getvalue().strip(), 'etag:"abc123"')
+
+            def mock_404(req, timeout=30):
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+
+            with unittest.mock.patch.object(s3_helper, "CONFIG", str(config_file)), \
+                 unittest.mock.patch.object(sys, "argv", [
+                     "s3_helper.py", "get_bundle", "_history/codex/private/slug.bundle", str(out_file),
+                 ]), \
+                 unittest.mock.patch.dict(os.environ, {"ARTIFACT_SFTP_MCP_CALL": "1"}), \
+                 unittest.mock.patch.object(urllib.request, "urlopen", side_effect=mock_404):
+                with self.assertRaises(SystemExit) as ctx:
+                    s3_helper.main()
+            self.assertEqual(ctx.exception.code, 1)
+
+            def mock_500(req, timeout=30):
+                raise urllib.error.HTTPError(req.full_url, 500, "Server Error", {}, io.BytesIO(b"boom"))
+
+            with unittest.mock.patch.object(s3_helper, "CONFIG", str(config_file)), \
+                 unittest.mock.patch.object(sys, "argv", [
+                     "s3_helper.py", "get_bundle", "_history/codex/private/slug.bundle", str(out_file),
+                 ]), \
+                 unittest.mock.patch.dict(os.environ, {"ARTIFACT_SFTP_MCP_CALL": "1"}), \
+                 unittest.mock.patch.object(urllib.request, "urlopen", side_effect=mock_500):
+                with self.assertRaises(SystemExit) as ctx:
+                    s3_helper.main()
+            self.assertEqual(ctx.exception.code, 4)
+
+    def test_get_bundle_rejects_oversized_body(self) -> None:
+        client = s3_helper.S3Client(CONFIG)
+        oversized = fake_response()
+        oversized.headers = {"Content-Length": str(s3_helper.MAX_BUNDLE_BYTES + 1)}
+        with unittest.mock.patch.object(urllib.request, "urlopen", return_value=oversized), \
+             contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                client.get_object_with_etag("_history/a/b/c.bundle", max_bytes=s3_helper.MAX_BUNDLE_BYTES)
+        self.assertEqual(ctx.exception.code, 4)
+
+    def test_put_bundle_signs_conditional_headers_and_maps_conflicts_to_exit_5(self) -> None:
+        """If-None-Match / If-Match are covered by SigV4 SignedHeaders; 412/409 exit 5."""
+        captured = []
+
+        def mock_ok(req, timeout=30):
+            captured.append(req)
+            return fake_response()
+
+        with tempfile.TemporaryDirectory() as temp:
+            config_file = Path(temp) / "config"
+            config_file.write_text(
+                "\n".join(f"{key}={value}" for key, value in CONFIG.items()) + "\n",
+                encoding="utf-8",
+            )
+            bundle = Path(temp) / "history.bundle"
+            bundle.write_bytes(b"bundle-data")
+
+            # First publish: If-None-Match: *
+            with unittest.mock.patch.object(s3_helper, "CONFIG", str(config_file)), \
+                 unittest.mock.patch.object(sys, "argv", [
+                     "s3_helper.py", "put_bundle", str(bundle), "_history/codex/private/slug.bundle", "*",
+                 ]), \
+                 unittest.mock.patch.dict(os.environ, {"ARTIFACT_SFTP_MCP_CALL": "1"}), \
+                 unittest.mock.patch.object(urllib.request, "urlopen", side_effect=mock_ok):
+                s3_helper.main()
+
+            # Subsequent publish: If-Match: "etag-v1"
+            with unittest.mock.patch.object(s3_helper, "CONFIG", str(config_file)), \
+                 unittest.mock.patch.object(sys, "argv", [
+                     "s3_helper.py", "put_bundle", str(bundle), "_history/codex/private/slug.bundle", '"etag-v1"',
+                 ]), \
+                 unittest.mock.patch.dict(os.environ, {"ARTIFACT_SFTP_MCP_CALL": "1"}), \
+                 unittest.mock.patch.object(urllib.request, "urlopen", side_effect=mock_ok):
+                s3_helper.main()
+
+            self.assertEqual(len(captured), 2)
+            req1, req2 = captured
+            self.assertEqual(req1.get_header("If-none-match"), "*")
+            self.assertIn("SignedHeaders=", req1.headers["Authorization"])
+            signed1 = req1.headers["Authorization"].split("SignedHeaders=")[1].split(",")[0]
+            self.assertIn("if-none-match", signed1.split(";"))
+
+            self.assertEqual(req2.get_header("If-match"), '"etag-v1"')
+            signed2 = req2.headers["Authorization"].split("SignedHeaders=")[1].split(",")[0]
+            self.assertIn("if-match", signed2.split(";"))
+
+            # HTTP 412 and 409 -> exit 5 (EXIT_CONFLICT)
+            for status in (412, 409):
+                def mock_conflict(req, timeout=30, code=status):
+                    raise urllib.error.HTTPError(req.full_url, code, "Conflict", {}, io.BytesIO(b"etag mismatch"))
+
+                with unittest.mock.patch.object(s3_helper, "CONFIG", str(config_file)), \
+                     unittest.mock.patch.object(sys, "argv", [
+                         "s3_helper.py", "put_bundle", str(bundle), "_history/codex/private/slug.bundle", '"stale"',
+                     ]), \
+                     unittest.mock.patch.dict(os.environ, {"ARTIFACT_SFTP_MCP_CALL": "1"}), \
+                     unittest.mock.patch.object(urllib.request, "urlopen", side_effect=mock_conflict):
+                    with self.assertRaises(SystemExit) as ctx:
+                        s3_helper.main()
+                self.assertEqual(ctx.exception.code, 5)
+
+            # Oversized bundle -> exit 4
+            big_bundle = Path(temp) / "big.bundle"
+            with open(big_bundle, "wb") as handle:
+                handle.seek(s3_helper.MAX_BUNDLE_BYTES)
+                handle.write(b"\x00")
+            with unittest.mock.patch.object(s3_helper, "CONFIG", str(config_file)), \
+                 unittest.mock.patch.object(sys, "argv", [
+                     "s3_helper.py", "put_bundle", str(big_bundle), "_history/codex/private/slug.bundle", "*",
+                 ]), \
+                 unittest.mock.patch.dict(os.environ, {"ARTIFACT_SFTP_MCP_CALL": "1"}):
+                with self.assertRaises(SystemExit) as ctx:
+                    s3_helper.main()
+            self.assertEqual(ctx.exception.code, 4)
+
+    def test_delete_key_is_idempotent_on_404_and_fails_4_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config_file = Path(temp) / "config"
+            config_file.write_text(
+                "\n".join(f"{key}={value}" for key, value in CONFIG.items()) + "\n",
+                encoding="utf-8",
+            )
+            deleted = []
+
+            def mock_404(req, timeout=30):
+                deleted.append((req.get_method(), req.full_url))
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+
+            with unittest.mock.patch.object(s3_helper, "CONFIG", str(config_file)), \
+                 unittest.mock.patch.object(sys, "argv", [
+                     "s3_helper.py", "delete_key", "_history/codex/private/slug.bundle",
+                 ]), \
+                 unittest.mock.patch.dict(os.environ, {"ARTIFACT_SFTP_MCP_CALL": "1"}), \
+                 unittest.mock.patch.object(urllib.request, "urlopen", side_effect=mock_404):
+                s3_helper.main()
+            self.assertEqual(len(deleted), 1)
+            self.assertEqual(deleted[0][0], "DELETE")
+            self.assertIn("_history/codex/private/slug.bundle", deleted[0][1])
+
+            def mock_403(req, timeout=30):
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"denied"))
+
+            with unittest.mock.patch.object(s3_helper, "CONFIG", str(config_file)), \
+                 unittest.mock.patch.object(sys, "argv", [
+                     "s3_helper.py", "delete_key", "_history/codex/private/slug.bundle",
+                 ]), \
+                 unittest.mock.patch.dict(os.environ, {"ARTIFACT_SFTP_MCP_CALL": "1"}), \
+                 unittest.mock.patch.object(urllib.request, "urlopen", side_effect=mock_403):
+                with self.assertRaises(SystemExit) as ctx:
+                    s3_helper.main()
+            self.assertEqual(ctx.exception.code, 4)
+
+    def test_bundle_guards_symlink_cond_and_rkey(self) -> None:
+        client = s3_helper.S3Client(CONFIG)
+        with self.assertRaises(SystemExit) as ctx:
+            client.put_object_conditional(
+                "_history/a/b/c.bundle", b"x", if_match='"e"', if_none_match="*"
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        with self.assertRaises(SystemExit) as ctx:
+            client.put_object_conditional("_history/a/b/c.bundle", b"x")
+        self.assertEqual(ctx.exception.code, 2)
+
+        with tempfile.TemporaryDirectory() as temp:
+            config_file = Path(temp) / "config"
+            config_file.write_text(
+                "\n".join(f"{key}={value}" for key, value in CONFIG.items()) + "\n",
+                encoding="utf-8",
+            )
+            real = Path(temp) / "real.bundle"
+            real.write_bytes(b"ok")
+            sym = Path(temp) / "sym.bundle"
+            sym.symlink_to(real)
+
+            with unittest.mock.patch.object(s3_helper, "CONFIG", str(config_file)), \
+                 unittest.mock.patch.dict(os.environ, {"ARTIFACT_SFTP_MCP_CALL": "1"}):
+                for argv in (
+                    ["s3_helper.py", "get_bundle", "_history/a/b/c.bundle", str(sym)],
+                    ["s3_helper.py", "put_bundle", str(sym), "_history/a/b/c.bundle", "*"],
+                ):
+                    with unittest.mock.patch.object(sys, "argv", argv):
+                        with self.assertRaises(SystemExit) as ctx:
+                            s3_helper.main()
+                    self.assertEqual(ctx.exception.code, 4)
+                for argv in (
+                    ["s3_helper.py", "put_bundle", str(real), "_history/a/b/c.bundle", "-"],
+                    ["s3_helper.py", "put_bundle", str(real), "_history/a/b/c.bundle"],
+                    ["s3_helper.py", "get_bundle", "_history/../secret", str(real)],
+                    ["s3_helper.py", "delete_key", "_history/a/b/"],
+                ):
+                    with unittest.mock.patch.object(sys, "argv", argv):
+                        with self.assertRaises(SystemExit) as ctx:
+                            s3_helper.main()
+                    self.assertEqual(ctx.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

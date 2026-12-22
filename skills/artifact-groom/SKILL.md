@@ -47,8 +47,8 @@ Call `artifact_sftp_list` with `project_path` (optional `tool`, `visibility`, an
 }
 ```
 
-- Inspects all tool namespaces (`codex`, `openclaw`, `claude`) and visibilities (`private`, `public`) in `docs/artifacts/`.
-- Retrieves each artifact's `latest_version`, `latest_snapshot`, `snapshot_count`, `mtime`, and `index_sha256`.
+- Inspects all namespaces (legacy tool names and v1 project ids) and visibilities (`private`, `public`) in `docs/artifacts/`.
+- Retrieves each artifact's `latest_version`, `history_bundle_present`, `history_bundle_version`, `history_bundle_size`, legacy `latest_snapshot` / `snapshot_count`, `mtime`, and `index_sha256`.
 - Discovers `local_drafts` with structured metadata (`path`, `mtime`, `size`, `sha256`), automatically pruning build/cache trees (`dist/`, `build/`, `coverage/`, `.next/`).
 
 ---
@@ -149,7 +149,7 @@ Once confirmed, execute publication via MCP:
 *(For public visibility, provide BOTH `confirm: true` and `confirm_public: true`)*.
 
 #### Post-Publish Completion:
-- The publisher automatically updates `docs/artifacts/<tool>/<vis>/<slug>/index.html` and creates the new versioned snapshot (e.g. `system-arch--2--<timestamp>.html`).
+- The publisher automatically updates `docs/artifacts/<namespace>/<vis>/<slug>/index.html` and commits the new version into `history.bundle` (synced to non-web-served `_history/<namespace>/<vis>/<slug>.bundle`). No duplicate `--<version>--<timestamp>.html` snapshot is created.
 - Report the published URL, assigned version number, and updated health status to the user.
 - **Do not execute redundant read/verify calls.** The publication is complete and verified.
 

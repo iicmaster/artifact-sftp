@@ -5,8 +5,8 @@ Used only when SFTP_PASS is set in the config. Reads the fixed config path itsel
 so the password never crosses argv or the environment. Host key is verified against
 the same pinned known_hosts file the OpenSSH path uses.
 
-ops: exists RPATH | upload LOCAL RPATH [VERSIONED_NAME] | delete RPATH | list RBASE
-      | versions RPATH | get RFILE LFILE
+ops: exists RPATH | upload LOCAL RPATH [VERSIONED_NAME] | upload_file LOCAL RFILE
+      | delete RPATH | delete_file RFILE | list RBASE | versions RPATH | get RFILE LFILE
 Exit: 0 ok | 1 remote path confirmed absent (exists/get only) | 2 usage
       | 4 refused/failed (messages on stderr) | 10 outside the MCP adapter
 
@@ -23,6 +23,8 @@ import os
 import sys
 
 CONFIG = os.path.expanduser("~/.config/artifact-sftp/config")
+MAX_BYTES = 5 * 1024 * 1024  # 5 MiB safety ceiling for HTML artifacts
+MAX_BUNDLE_BYTES = 10 * 1024 * 1024  # 10 MiB safety ceiling for history bundles
 
 EXIT_USAGE = 2
 EXIT_FAILED = 4
@@ -138,7 +140,7 @@ def mkdirs(sftp, path):
 def main():
     require_mcp_call()
     if len(sys.argv) < 3:
-        _fail("usage: sftp_helper.py exists|upload|delete|list|versions|get ARGS", EXIT_USAGE)
+        _fail("usage: sftp_helper.py exists|upload|upload_file|delete|delete_file|list|versions|get ARGS", EXIT_USAGE)
     op = sys.argv[1]
     cfg = read_cfg()
     t, sftp = connect(cfg)
@@ -152,7 +154,7 @@ def main():
                 _fail(f"exists failed for {sys.argv[2]!r}: {e!r}")
         elif op == "upload":
             local, rpath = sys.argv[2], sys.argv[3]
-            vname = sys.argv[4] if len(sys.argv) > 4 else None
+            vname = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] != "-" else None
             mkdirs(sftp, rpath)
             tmp, final = rpath + "/index.html.tmp", rpath + "/index.html"
             sftp.put(local, tmp)
@@ -171,6 +173,66 @@ def main():
                     sftp.chmod(tgt, 0o644)
                 except Exception:
                     pass  # some servers reject chmod; upload already live — never fail after it
+        elif op == "upload_file":
+            if len(sys.argv) < 4:
+                _fail("usage: sftp_helper.py upload_file LOCAL RFILE", EXIT_USAGE)
+            local, rfile = sys.argv[2], sys.argv[3]
+            if not rfile or rfile.endswith("/") or ".." in rfile.split("/"):
+                _fail(f"invalid remote file path: {rfile!r}", EXIT_USAGE)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(local, flags)
+            except OSError as e:
+                _fail(f"upload_file source must be a regular non-symlink file: {local} ({e})")
+            import stat as _stat
+            try:
+                st = os.fstat(fd)
+                if not _stat.S_ISREG(st.st_mode):
+                    _fail(f"upload_file source must be a regular non-symlink file: {local}")
+                with os.fdopen(fd, "rb") as handle:
+                    fd = -1
+                    data = handle.read(MAX_BUNDLE_BYTES + 1)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            if len(data) > MAX_BUNDLE_BYTES:
+                _fail(f"upload_file exceeds {MAX_BUNDLE_BYTES} byte safety ceiling")
+            parent = os.path.dirname(rfile.rstrip("/"))
+            if parent:
+                mkdirs(sftp, parent)
+            tmp = rfile + ".tmp"
+            import io as _io
+            try:
+                sftp.putfo(_io.BytesIO(data), tmp)
+                with contextlib.suppress(Exception):
+                    sftp.chmod(tmp, 0o600)
+                if hasattr(sftp, "posix_rename"):
+                    try:
+                        sftp.posix_rename(tmp, rfile)
+                    except (IOError, OSError):
+                        with contextlib.suppress(Exception):
+                            sftp.remove(rfile)
+                        sftp.rename(tmp, rfile)
+                else:
+                    try:
+                        sftp.remove(rfile)
+                    except Exception as e:
+                        if not _remote_enoent(e):
+                            raise
+                    sftp.rename(tmp, rfile)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    sftp.remove(tmp)
+                raise
+        elif op == "delete_file":
+            rfile = sys.argv[2]
+            if not rfile or rfile.endswith("/") or ".." in rfile.split("/"):
+                _fail(f"invalid remote file path: {rfile!r}", EXIT_USAGE)
+            try:
+                sftp.remove(rfile)
+            except Exception as e:
+                if not _remote_enoent(e):
+                    _fail(f"delete_file failed for {rfile!r}: {e!r}")
         elif op == "delete":
             rpath = sys.argv[2]
             try:
@@ -204,11 +266,15 @@ def main():
         elif op == "get":
             rfile, lfile = sys.argv[2], sys.argv[3]
             try:
-                sftp.stat(rfile)  # remote-only probe: local errors are impossible here
+                st = sftp.stat(rfile)  # remote-only probe: local errors are impossible here
             except Exception as e:
                 if _remote_enoent(e):
                     raise SystemExit(1)  # genuinely absent — read-artifact.sh maps 1 to not-found
                 _fail(f"get failed for {rfile!r}: {e!r}")
+            remote_size = getattr(st, "st_size", None)
+            size_limit = MAX_BUNDLE_BYTES if rfile.endswith(".bundle") else MAX_BYTES
+            if isinstance(remote_size, int) and remote_size > size_limit:
+                _fail(f"remote file {rfile!r} exceeds {size_limit} byte safety ceiling ({remote_size} bytes)")
             sftp.get(rfile, lfile)  # a local write error -> global guard -> exit 4
         elif op == "list":
             base = sys.argv[2]

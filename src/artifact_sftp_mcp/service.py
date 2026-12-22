@@ -26,7 +26,8 @@ from .models import ErrorDetail, ToolOutput
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 SNAPSHOT_RE = re.compile(r"^([a-z0-9][a-z0-9-]{0,62})--([1-9][0-9]*)--([0-9]{8}T[0-9]{6}Z)\.html$")
 PROFILE_V1_RE = re.compile(r"^(profile version: v1 project namespace)$")
-PUBLISHED_RE = re.compile(r"^published v([1-9][0-9]*) \(snapshot: ([^)]+)\)$")
+PUBLISHED_RE = re.compile(r"^published v([1-9][0-9]*) \((?:snapshot|bundle): ([^)]+)\)$")
+MAX_BUNDLE_BYTES = 10 * 1024 * 1024
 def _posix_to_win(value: str) -> str:
     # Windows hosts: Git Bash child scripts print POSIX drive paths (/e/...);
     # Windows pathlib treats those as relative. Normalize to e:/... before use.
@@ -38,6 +39,7 @@ def _posix_to_win(value: str) -> str:
 
 READ_BACK_RE = re.compile(r"^read-back: ((?:/|[A-Za-z]:[\\/]|\\\\).+)$")
 SNAPSHOT_PATH_RE = re.compile(r"^snapshot: ((?:/|[A-Za-z]:[\\/]|\\\\).+)$")
+HISTORY_BUNDLE_PATH_RE = re.compile(r"^history-bundle: ((?:/|[A-Za-z]:[\\/]|\\\\).+)$")
 AUTH_RE = re.compile(r"^auth: (password|ssh-key|1password|s3-api-token)$")
 STORAGE_DRIVER_RE = re.compile(r"^storage driver: (sftp|s3)$")
 DEFAULT_TOOL_RE = re.compile(r"^default tool: (codex|openclaw|claude)$")
@@ -499,19 +501,17 @@ class ArtifactSftpService:
         markers = self._publish_markers(command.stderr)
         read_back = markers.get("read_back")
         snapshot = markers.get("snapshot")
-        if read_back is None or snapshot is None:
+        history_bundle = markers.get("history_bundle")
+        if read_back is None or (snapshot is None and history_bundle is None):
             return self._error(
                 "publish", 0, "publish_contract_error",
                 "Publisher succeeded without the required local archive markers.",
                 "Do not treat the remote URL as readable evidence; inspect the local archive gate.",
             )
         current = self._archive_details(_posix_to_win(read_back), project, "publish")
-        snapshot_details = self._archive_details(_posix_to_win(snapshot), project, "publish")
         if isinstance(current, ServiceResponse):
             return current
-        if isinstance(snapshot_details, ServiceResponse):
-            return snapshot_details
-        if current["kind"] != "current" or snapshot_details["kind"] != "snapshot":
+        if current["kind"] != "current":
             return self._error(
                 "publish", 0, "publish_contract_error",
                 "Publisher returned archive paths with unexpected identities.",
@@ -523,7 +523,35 @@ class ArtifactSftpService:
                 "Publisher archive identity does not match the requested target.",
                 "Stop and inspect the local project before publishing again.",
             )
+        snapshot_path: str | None = None
+        snapshot_filename: str | None = None
+        if snapshot is not None:
+            snapshot_details = self._archive_details(_posix_to_win(snapshot), project, "publish")
+            if isinstance(snapshot_details, ServiceResponse):
+                return snapshot_details
+            if snapshot_details["kind"] != "snapshot":
+                return self._error(
+                    "publish", 0, "publish_contract_error",
+                    "Publisher returned archive paths with unexpected identities.",
+                    "Do not retry blindly; inspect the archive path contract.",
+                )
+            snapshot_path = snapshot_details["path"]
+            snapshot_filename = snapshot_details["filename"]
+        history_bundle_path: str | None = None
+        if history_bundle is not None:
+            bundle_details = self._bundle_details(
+                _posix_to_win(history_bundle), project, namespace, visibility, slug
+            )
+            if isinstance(bundle_details, ServiceResponse):
+                return bundle_details
+            history_bundle_path = bundle_details["path"]
         version = markers.get("version")
+        if history_bundle is not None and version is None:
+            return self._error(
+                "publish", 0, "publish_contract_error",
+                "Publisher returned a history bundle marker without a published version.",
+                "Do not treat the publish as complete; inspect the publisher output contract.",
+            )
         result = {
             "status": "published",
             "dry_run": False,
@@ -534,8 +562,9 @@ class ArtifactSftpService:
             "visibility": visibility,
             "version": version,
             "read_back_path": current["path"],
-            "snapshot_path": snapshot_details["path"],
-            "snapshot_filename": snapshot_details["filename"],
+            "history_bundle_path": history_bundle_path,
+            "snapshot_path": snapshot_path,
+            "snapshot_filename": snapshot_filename,
             "archive_sha256": current["sha256"],
             "verification": {
                 "local_archive": "written",
@@ -779,36 +808,72 @@ class ArtifactSftpService:
                                 snapshots.append((v_num, ts, child))
 
                         snapshots.sort(key=lambda s: (s[0], s[1]))
-                        latest_version = snapshots[-1][0] if snapshots else (1 if index_present else 0)
-                        latest_snapshot = snapshots[-1][2].name if snapshots else ("index.html" if index_present else "")
-                        latest_timestamp = snapshots[-1][1] if snapshots else ""
-
-                        latest_mtime: int | None = None
-                        try:
-                            mtime_target = snapshots[-1][2] if snapshots else (index_file if index_present else slug_dir)
-                            latest_mtime = int(mtime_target.stat().st_mtime)
-                        except OSError:
-                            pass
-
                         artifacts.append({
                             "project": t_name,
                             "tool": t_name if t_name in TOOLS else None,
                             "visibility": v_name,
                             "slug": slug,
-                            "latest_version": latest_version,
-                            "latest_snapshot": latest_snapshot,
-                            "latest_timestamp": latest_timestamp,
+                            "latest_version": snapshots[-1][0] if snapshots else (1 if index_present else 0),
+                            "latest_snapshot": snapshots[-1][2].name if snapshots else ("index.html" if index_present else ""),
+                            "latest_timestamp": snapshots[-1][1] if snapshots else "",
                             "snapshot_count": len(snapshots),
+                            "history_bundle_present": (slug_dir / "history.bundle").is_file() and not (slug_dir / "history.bundle").is_symlink(),
+                            "history_bundle_path": str(slug_dir / "history.bundle") if ((slug_dir / "history.bundle").is_file() and not (slug_dir / "history.bundle").is_symlink()) else None,
+                            "history_bundle_size": 0,
+                            "history_bundle_version": None,
                             "archive_dir": str(slug_dir),
                             "index_present": index_present,
                             "index_sha256": index_sha256,
-                            "mtime": latest_mtime,
+                            "mtime": None,
+                            "_slug_dir": slug_dir,
+                            "_index_file": index_file if index_present else None,
+                            "_latest_snapshot_path": snapshots[-1][2] if snapshots else None,
                         })
 
         total_artifacts_count = len(artifacts)
         artifacts_truncated = total_artifacts_count > clamped_limit
         if artifacts_truncated:
             artifacts = artifacts[:clamped_limit]
+
+        # Inspect history bundles only for the truncated result window to avoid
+        # N+1 subprocess storms on large project inventories.
+        for item in artifacts:
+            slug_dir = item.pop("_slug_dir")
+            index_file = item.pop("_index_file")
+            latest_snap_path = item.pop("_latest_snapshot_path")
+            assert isinstance(slug_dir, Path)
+            bundle_file = slug_dir / "history.bundle"
+            bundle_present = bool(item["history_bundle_present"])
+            bundle_size = 0
+            bundle_version: int | None = None
+            if bundle_present:
+                try:
+                    bundle_size = int(bundle_file.stat().st_size)
+                except OSError:
+                    pass
+                bundle_version = self._inspect_bundle_version(bundle_file)
+            item["history_bundle_size"] = bundle_size
+            item["history_bundle_version"] = bundle_version
+            snap_ver = int(item["latest_version"]) if int(item["snapshot_count"]) > 0 else 0
+            latest_ver = max(snap_ver, bundle_version or 0)
+            if latest_ver == 0 and bool(item["index_present"]):
+                latest_ver = 1
+            item["latest_version"] = latest_ver
+            candidates: list[tuple[int, Path]] = []
+            for p in (latest_snap_path, index_file, bundle_file if bundle_present else None):
+                if p is None:
+                    continue
+                try:
+                    candidates.append((int(p.stat().st_mtime), p))
+                except OSError:
+                    continue
+            if candidates:
+                item["mtime"] = max(c[0] for c in candidates)
+            else:
+                try:
+                    item["mtime"] = int(slug_dir.stat().st_mtime)
+                except OSError:
+                    pass
 
         local_drafts: list[dict[str, object]] = []
         local_drafts_truncated = False
@@ -1184,11 +1249,102 @@ class ArtifactSftpService:
             return None
         return value
 
+    def _bundle_details(
+        self,
+        value: str,
+        project: Path,
+        namespace: str,
+        visibility: str,
+        slug: str,
+    ) -> dict[str, object] | ServiceResponse:
+        candidate = Path(value)
+        if not candidate.is_absolute() or candidate.is_symlink() or not candidate.is_file():
+            return self._error(
+                "publish", 3, "unsafe_archive_path",
+                "Local history bundle path is missing, unsafe, or not a regular file.",
+                "Use the publishing project's verified docs/artifacts archive.",
+            )
+        try:
+            stat_info = candidate.stat()
+            if stat_info.st_size == 0:
+                return self._error(
+                    "publish", 2, "publish_contract_error",
+                    "Local history bundle is empty (0 bytes).",
+                    "Do not treat an empty bundle as valid history; republish or inspect the bundle helper.",
+                )
+            if stat_info.st_size > MAX_BUNDLE_BYTES:
+                return self._error(
+                    "publish", 2, "oversized_bundle",
+                    f"History bundle size ({stat_info.st_size} bytes) exceeds the 10 MiB safety limit.",
+                    "Artifact history bundles must be 10 MiB or smaller.",
+                )
+        except OSError:
+            return self._error(
+                "publish", 3, "unsafe_archive_path",
+                "Local history bundle path could not be checked safely.",
+                "Use the publishing project's verified docs/artifacts archive.",
+            )
+        try:
+            resolved = candidate.resolve(strict=True)
+            archive_root = (project / "docs/artifacts").resolve(strict=True)
+            relative = resolved.relative_to(archive_root)
+        except (OSError, ValueError):
+            return self._error(
+                "publish", 2, "archive_outside_project",
+                "Resolved history bundle is outside this project's docs/artifacts tree.",
+                "Do not use an arbitrary local path as an Artifact SFTP history bundle.",
+            )
+        if relative.parts != (namespace, visibility, slug, "history.bundle"):
+            return self._error(
+                "publish", 2, "publish_contract_error",
+                "Publisher history bundle identity does not match the requested target.",
+                "Stop and inspect the local project before publishing again.",
+            )
+        return {"path": str(resolved), "size": int(stat_info.st_size)}
+
+    def _inspect_bundle_version(self, bundle_path: Path) -> int | None:
+        if self.plugin_root is None:
+            return None
+        helper = self.plugin_root / "skills/artifact-sftp/scripts/history_bundle.py"
+        if helper.is_symlink() or not helper.is_file():
+            return None
+        env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(Path.home()),
+            "ARTIFACT_SFTP_MCP_CALL": "1",
+        }
+        for key in ("SystemRoot", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        try:
+            completed = subprocess.run(
+                [sys.executable, str(helper), "inspect", str(bundle_path)],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if completed.returncode != 0:
+            return None
+        for line in completed.stdout.splitlines():
+            if line.startswith("version: "):
+                raw_ver = line[len("version: "):].strip()
+                if raw_ver.isdigit():
+                    return int(raw_ver)
+        return None
+
     def _publish_markers(self, stderr: str) -> dict[str, object]:
         markers: dict[str, object] = {}
         for line in stderr.splitlines():
             if match := READ_BACK_RE.fullmatch(line):
                 markers["read_back"] = match.group(1)
+            elif match := HISTORY_BUNDLE_PATH_RE.fullmatch(line):
+                markers["history_bundle"] = match.group(1)
             elif match := SNAPSHOT_PATH_RE.fullmatch(line):
                 markers["snapshot"] = match.group(1)
             elif match := PUBLISHED_RE.fullmatch(line):
@@ -1200,11 +1356,24 @@ class ArtifactSftpService:
             classified = self._project_arg_failure("publish", stderr)
             if classified is not None:
                 return classified
+        if exit_code == 3 and "git CLI is required" in stderr:
+            return self._error(
+                "publish", 3, "git_missing",
+                "The git CLI is required for artifact history bundles but was not found on PATH.",
+                "Install git on the MCP host and retry publishing.",
+            )
         if exit_code == 4 and "shared-origin audit gate" in stderr:
             return self._error(
                 "publish", 4, "external_content_blocked",
                 "The publisher's shared-origin audit gate detected external active content (artifact-audit Dimension 5).",
                 "Rewrite the highlighted source as inline or relative; the gate has no override.",
+            )
+        if exit_code == 5 and "concurrent publish conflict" in stderr:
+            return self._error(
+                "publish", 5, "bundle_conflict",
+                "Another publish updated the remote history bundle concurrently; the live index was left unchanged.",
+                "Retry publishing so the publisher re-syncs the latest remote bundle and commits the next version.",
+                retryable=True,
             )
         mapping = {
             2: ("invalid_input", "Publisher rejected the requested input.", "Correct the tool arguments and retry."),

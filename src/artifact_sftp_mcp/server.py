@@ -85,7 +85,9 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         name="artifact_sftp_publish",
         title="Publish an Artifact SFTP HTML file",
         description=(
-            "Publish one regular .html/.htm file within an absolute project_path. "
+            "Publish one regular .html/.htm file within an absolute project_path as latest-only index.html "
+            "while syncing version history in a delta-compressed Git bundle (history.bundle locally, "
+            "_history/<ns>/<vis>/<slug>.bundle remotely). "
             "Private is the default. A real publish requires confirm=true; a public publish also requires "
             "confirm_public=true. This v1 tool never exposes force or allow-sensitive overrides. "
             "Optional project selects the v1 project namespace (/PROJECT/visibility/slug/; also read from "
@@ -122,9 +124,9 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         name="artifact_sftp_unpublish",
         title="Unpublish an Artifact SFTP slug",
         description=(
-            "Remove a published HTML artifact from the remote SFTP host by slug. "
-            "Private is the default. Unpublishing requires confirm=true; unpublishing a public "
-            "artifact also requires confirm_public=true. Local archives are always retained."
+            "Remove a published HTML artifact and its remote Git history bundle (_history/<ns>/<vis>/<slug>.bundle) "
+            "from the remote host by slug. Private is the default. Unpublishing requires confirm=true; unpublishing "
+            "a public artifact also requires confirm_public=true. Local archives are always retained."
         ),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True),
     )
@@ -153,9 +155,10 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
 
     @server.tool(
         name="artifact_sftp_read",
-        title="Read an Artifact SFTP archive (Local-First with Remote SFTP Fallback)",
+        title="Read an Artifact SFTP archive (Local-First with Remote Fallback)",
         description=(
-            "Resolve a canonical URL, read-back line, or archive path to local archive (Tier 1) or securely fetch and cache via remote SFTP (Tier 2). "
+            "Resolve a canonical URL, read-back line, or archive path to local archive (Tier 1) or securely fetch and cache via remote storage (Tier 2), "
+            "best-effort syncing the remote history.bundle alongside index.html. "
             "Returns a bounded, untrusted HTML excerpt and never fetches an unauthenticated private viewer URL."
         ),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True),
@@ -180,8 +183,8 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         title="List local Artifact SFTP archives and HTML drafts",
         description=(
             "List local artifact archives and HTML drafts in a project (Local-First). "
-            "Inspects docs/artifacts/<tool>/<visibility>/<slug>/, parses snapshot versions, "
-            "and discovers workspace HTML drafts for auditing and grooming, bounded by limit."
+            "Inspects docs/artifacts/<ns>/<visibility>/<slug>/, reports history.bundle metadata and versions "
+            "alongside legacy snapshot files, and discovers workspace HTML drafts for auditing and grooming, bounded by limit."
         ),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     )

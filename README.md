@@ -6,7 +6,8 @@ Artifact SFTP carries a document from draft to a stable URL on your own SFTP-bac
 host — and ships the editorial skills that make the document worth publishing. It is a
 plugin for Codex, Claude, and OpenClaw.
 
-It returns a stable URL, keeps versioned snapshots, defaults to private visibility, and
+It returns a stable URL, serves latest-only `index.html`, keeps version history in a
+delta-compressed Git bundle (`history.bundle`), defaults to private visibility, and
 applies [Sarabun](https://fonts.google.com/specimen/Sarabun) as the default Thai font.
 
 The repository contains no hosting credentials and does not grant access to the
@@ -33,9 +34,15 @@ skill you can invoke on its own.
 - Publishes a single HTML file to a stable URL. HTML, JavaScript, and application assets stay
   inline; the publisher adds the official Sarabun Google Fonts stylesheet as the one default
   external runtime dependency.
-- Keeps immutable timestamped versions beside the current `index.html`.
-- Keeps the stamped current file and snapshot in `docs/artifacts/<tool>/<visibility>/<slug>/`
-  before any SFTP upload.
+- Keeps version history in a single delta-compressed Git bundle (`history.bundle` built with
+  `git bundle create`, never zipping `.git`), uploaded to a non-web-served
+  `_history/<namespace>/<visibility>/<slug>.bundle` path instead of duplicate timestamped HTML
+  snapshots. Existing legacy `<slug>--<version>--<timestamp>.html` snapshots remain readable
+  and listable.
+- Keeps the stamped `index.html` and `history.bundle` in
+  `docs/artifacts/<namespace>/<visibility>/<slug>/` before any upload, and removes both the
+  served slug directory and remote `_history/<namespace>/<visibility>/<slug>.bundle` on
+  unpublish (while retaining the local archive).
 - Exposes publishing and local read-back to AI agents through a local stdio MCP server.
 - Separates runtimes (`codex`, `openclaw`, `claude`), and `private` and `public`, in the URL path.
 - Pins and verifies the SFTP host key.
@@ -187,7 +194,8 @@ The agent tool surface is deliberately small:
   private by default and requires `confirm=true`; public publishing also requires
   `confirm_public=true`. It deliberately has no `--force` or `--allow-sensitive` escape
   hatch.
-- `artifact_sftp_unpublish` removes a published HTML artifact from the remote SFTP host by slug.
+- `artifact_sftp_unpublish` removes a published HTML artifact and its remote
+  `_history/<namespace>/<visibility>/<slug>.bundle` history bundle from the remote host by slug.
   Requires `confirm=true` (and `confirm_public=true` for public artifacts). Local archives
   under `docs/artifacts/` are strictly retained.
 - `artifact_sftp_read` resolves a canonical URL, `read-back:` line, or local archive path
@@ -212,12 +220,21 @@ then stop. Do not ask an agent to inspect or paste the config, run a bundled set
 install a dependency, or try direct SFTP/HTTP. The environment owner repairs the boundary and
 the agent re-runs `artifact_sftp_status` through MCP.
 
-The local layout mirrors the remote artifact identity:
+The local layout mirrors the artifact identity:
 
 ```text
 docs/artifacts/codex/private/my-report/index.html
-docs/artifacts/codex/private/my-report/my-report--1--20260804T120000Z.html
+docs/artifacts/codex/private/my-report/history.bundle
 ```
+
+Remotely, only `index.html` is placed under `<namespace>/<visibility>/<slug>/`. Version
+history is synced to the non-web-served `_history/<namespace>/<visibility>/<slug>.bundle`
+object/file using conditional ETag writes (`If-None-Match: *` / `If-Match`) on S3/R2 and
+atomic temp-file rename on SFTP. Block `/_history/*` on any public custom domain (for example
+via a Cloudflare WAF rule or web-server deny rule) as defense in depth.
+
+Legacy archives containing `<slug>--<version>--<timestamp>.html` snapshots remain readable
+via `artifact_sftp_read` and continue to appear in `artifact_sftp_list`.
 
 `dry_run: true` reports the destination or unpublish target without modifying files. The current
 agent MCP policy does not expose force, sensitive-content override, or direct remote list operations.
@@ -238,9 +255,11 @@ artifact URL. It resolves the local archive before reading it, so an agent that 
 the file must not stop at an HTTP access error. Read an artifact from the local archive instead:
 
 ```text
-docs/artifacts/<tool>/<visibility>/<slug>/index.html
-docs/artifacts/<tool>/<visibility>/<slug>/<slug>--<version>--<timestamp>.html
+docs/artifacts/<namespace>/<visibility>/<slug>/index.html
+docs/artifacts/<namespace>/<visibility>/<slug>/history.bundle
 ```
+
+Legacy `<slug>--<version>--<timestamp>.html` snapshots also remain readable when present.
 
 The URL path encodes the archive path: `https://.../<tool>/<visibility>/<slug>/` maps to
 `docs/artifacts/<tool>/<visibility>/<slug>/`. Pass the URL or exact `read-back:` value to the
@@ -279,7 +298,10 @@ for script in skills/artifact-sftp/scripts/*.sh \
   skills/artifact-sftp-read/scripts/*.sh; do
   bash -n "$script"
 done
-python3 -m py_compile skills/artifact-sftp/scripts/sftp_helper.py
+python3 -m py_compile skills/artifact-sftp/scripts/history_bundle.py \
+  skills/artifact-sftp/scripts/s3_helper.py \
+  skills/artifact-sftp/scripts/sftp_helper.py \
+  src/artifact_sftp_mcp/*.py
 ```
 
 ## License

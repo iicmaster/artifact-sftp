@@ -20,6 +20,7 @@ from artifact_sftp_mcp.server import build_server  # noqa: E402
 from artifact_sftp_mcp.service import (  # noqa: E402
     ArtifactSftpService,
     CommandResult,
+    HISTORY_BUNDLE_PATH_RE,
     READ_BACK_RE,
     SNAPSHOT_PATH_RE,
     _posix_to_win,
@@ -246,6 +247,76 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(argv[:6], ("bash", str(ROOT / "skills/artifact-sftp/scripts/publish.sh"), "--slug", "report", "--tool", "codex"))
         self.assertNotIn("--allow-sensitive", argv)
         self.assertNotIn("--force", argv)
+
+    async def test_publish_parses_bundle_success_contract_without_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            project, _, current, snapshot = make_project(Path(temp))
+            snapshot.unlink()
+            bundle = current.parent / "history.bundle"
+            bundle.write_bytes(b"fake-bundle-bytes")
+            fake = FakeRunner(
+                command_result(
+                    0,
+                    stdout="https://artifacts.example/codex/private/report/\n",
+                    stderr=(
+                        f"read-back: {current}\n"
+                        f"history-bundle: {bundle}\n"
+                        "published v2 (bundle: history.bundle)\n"
+                    ),
+                )
+            )
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
+            response = await self.call(
+                server,
+                "artifact_sftp_publish",
+                {
+                    "project_path": str(project),
+                    "source_path": "report.html",
+                    "slug": "report",
+                    "tool": "codex",
+                    "confirm": True,
+                },
+            )
+
+        self.assertFalse(response.is_error)
+        result = response.structured_content["result"]
+        self.assertEqual(result["version"], 2)
+        self.assertEqual(result["read_back_path"], str(current.resolve()))
+        self.assertEqual(result["history_bundle_path"], str(bundle.resolve()))
+        self.assertIsNone(result["snapshot_path"])
+        self.assertIsNone(result["snapshot_filename"])
+
+    async def test_publish_rejects_history_bundle_outside_project(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            project, source, current, _ = make_project(Path(temp))
+            outside = Path(temp) / "history.bundle"
+            outside.write_bytes(b"fake-bundle")
+            fake = FakeRunner(
+                command_result(
+                    0,
+                    stdout="https://artifacts.example/codex/private/report/\n",
+                    stderr=(
+                        f"read-back: {current}\n"
+                        f"history-bundle: {outside}\n"
+                        "published v1 (bundle: history.bundle)\n"
+                    ),
+                )
+            )
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=fake, start_cwd=project))
+            response = await self.call(
+                server,
+                "artifact_sftp_publish",
+                {
+                    "project_path": str(project),
+                    "source_path": str(source),
+                    "slug": "report",
+                    "tool": "codex",
+                    "confirm": True,
+                },
+            )
+
+        self.assertTrue(response.is_error)
+        self.assertEqual(response.structured_content["error"]["code"], "archive_outside_project")
 
     async def test_publish_resolves_workspace_project_and_expects_project_url(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -933,6 +1004,10 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item["slug"], "report")
         self.assertEqual(item["latest_version"], 1)
         self.assertEqual(item["snapshot_count"], 1)
+        self.assertFalse(item["history_bundle_present"])
+        self.assertIsNone(item["history_bundle_path"])
+        self.assertEqual(item["history_bundle_size"], 0)
+        self.assertIsNone(item["history_bundle_version"])
         self.assertTrue(item["index_present"])
         self.assertEqual(len(result["local_drafts"]), 1)
         draft = result["local_drafts"][0]
@@ -940,6 +1015,45 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(draft["mtime"], int)
         self.assertGreater(draft["size"], 0)
         self.assertEqual(len(draft["sha256"]), 64)
+
+    async def test_list_inventory_reports_history_bundle_metadata_and_version(self) -> None:
+        import os
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp)
+            archive = project / "docs/artifacts/codex/private/bundled"
+            archive.mkdir(parents=True)
+            html = archive / "index.html"
+            html.write_text("<html><body>v3</body></html>", encoding="utf-8")
+            bundle = archive / "history.bundle"
+            helper = ROOT / "skills/artifact-sftp/scripts/history_bundle.py"
+            env = dict(os.environ, ARTIFACT_SFTP_MCP_CALL="1")
+            res = subprocess.run(
+                [sys.executable, str(helper), "commit", str(html), str(bundle), "3", "20261222T010000Z"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("version: 3", res.stdout)
+
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(), start_cwd=project))
+            response = await self.call(
+                server,
+                "artifact_sftp_list",
+                {"project_path": str(project)},
+            )
+
+        self.assertFalse(response.is_error)
+        item = response.structured_content["result"]["artifacts"][0]
+        self.assertEqual(item["slug"], "bundled")
+        self.assertTrue(item["history_bundle_present"])
+        self.assertEqual(item["history_bundle_path"], str(bundle.resolve()))
+        self.assertGreater(item["history_bundle_size"], 0)
+        self.assertEqual(item["history_bundle_version"], 3)
+        self.assertEqual(item["latest_version"], 3)
+        self.assertEqual(item["snapshot_count"], 0)
 
     async def test_list_inventory_filters_by_tool_and_visibility(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -1079,10 +1193,158 @@ class WindowsPathMarkerTests(unittest.TestCase):
         for value in (self.POSIX, self.DRIVE, self.UNC):
             self.assertEqual(READ_BACK_RE.match(f"read-back: {value}").group(1), value)
             self.assertEqual(SNAPSHOT_PATH_RE.match(f"snapshot: {value}").group(1), value)
+            self.assertEqual(HISTORY_BUNDLE_PATH_RE.match(f"history-bundle: {value}").group(1), value)
 
     def test_markers_reject_relative_paths(self) -> None:
         self.assertIsNone(READ_BACK_RE.match("read-back: docs/artifacts/codex/private/report/index.html"))
         self.assertIsNone(SNAPSHOT_PATH_RE.match("snapshot: report--1--20260810T120000Z.html"))
+
+
+class HistoryBundleServiceEdgeTests(unittest.IsolatedAsyncioTestCase):
+    async def call(self, server: object, tool: str, args: dict[str, object]) -> object:
+        return await server.call_tool(tool, args)
+
+    async def test_publish_rejects_missing_version_and_bad_bundles(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            project, source, current, _ = make_project(Path(temp))
+            bundle = current.parent / "history.bundle"
+            bundle.write_bytes(b"")  # 0-byte
+
+            # 0-byte bundle -> publish_contract_error
+            res_zero = command_result(
+                0,
+                stdout="https://artifacts.example/codex/private/report/\n",
+                stderr=f"read-back: {current}\nhistory-bundle: {bundle}\npublished v1 (bundle: history.bundle)\n",
+            )
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(res_zero), start_cwd=project))
+            resp = await self.call(
+                server, "artifact_sftp_publish",
+                {"project_path": str(project), "source_path": str(source), "slug": "report", "tool": "codex", "confirm": True},
+            )
+            self.assertTrue(resp.is_error)
+            self.assertEqual(resp.structured_content["error"]["code"], "publish_contract_error")
+
+            # Missing published vN line -> publish_contract_error
+            bundle.write_bytes(b"non-empty-bundle")
+            runner_nover = FakeRunner(command_result(
+                0,
+                stdout="https://artifacts.example/codex/private/report/\n",
+                stderr=f"read-back: {current}\nhistory-bundle: {bundle}\n",
+            ))
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=runner_nover, start_cwd=project))
+            resp = await self.call(
+                server, "artifact_sftp_publish",
+                {"project_path": str(project), "source_path": str(source), "slug": "report", "tool": "codex", "confirm": True},
+            )
+            self.assertTrue(resp.is_error)
+            self.assertEqual(resp.structured_content["error"]["code"], "publish_contract_error")
+
+            # Missing bundle and snapshot markers -> publish_contract_error
+            runner_nomark = FakeRunner(command_result(
+                0,
+                stdout="https://artifacts.example/codex/private/report/\n",
+                stderr=f"read-back: {current}\n",
+            ))
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=runner_nomark, start_cwd=project))
+            resp = await self.call(
+                server, "artifact_sftp_publish",
+                {"project_path": str(project), "source_path": str(source), "slug": "report", "tool": "codex", "confirm": True},
+            )
+            self.assertTrue(resp.is_error)
+            self.assertEqual(resp.structured_content["error"]["code"], "publish_contract_error")
+
+            # Symlinked bundle -> unsafe_archive_path
+            sym = current.parent / "sym.bundle"
+            sym.symlink_to(bundle)
+            runner_sym = FakeRunner(command_result(
+                0,
+                stdout="https://artifacts.example/codex/private/report/\n",
+                stderr=f"read-back: {current}\nhistory-bundle: {sym}\npublished v1 (bundle: history.bundle)\n",
+            ))
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=runner_sym, start_cwd=project))
+            resp = await self.call(
+                server, "artifact_sftp_publish",
+                {"project_path": str(project), "source_path": str(source), "slug": "report", "tool": "codex", "confirm": True},
+            )
+            self.assertTrue(resp.is_error)
+            self.assertEqual(resp.structured_content["error"]["code"], "unsafe_archive_path")
+
+            # Oversized bundle -> oversized_bundle
+            with open(bundle, "wb") as handle:
+                handle.seek(10 * 1024 * 1024)
+                handle.write(b"\x00")
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(res_zero), start_cwd=project))
+            resp = await self.call(
+                server, "artifact_sftp_publish",
+                {"project_path": str(project), "source_path": str(source), "slug": "report", "tool": "codex", "confirm": True},
+            )
+            self.assertTrue(resp.is_error)
+            self.assertEqual(resp.structured_content["error"]["code"], "oversized_bundle")
+
+    async def test_publish_maps_bundle_conflict_and_git_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            project, source, _, _ = make_project(Path(temp))
+            runner_conflict = FakeRunner(
+                command_result(5, stderr="ERROR: concurrent publish conflict on _history/a/b/c.bundle\n")
+            )
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=runner_conflict, start_cwd=project))
+            resp = await self.call(
+                server, "artifact_sftp_publish",
+                {"project_path": str(project), "source_path": str(source), "slug": "report", "tool": "codex", "confirm": True},
+            )
+            self.assertTrue(resp.is_error)
+            self.assertEqual(resp.structured_content["error"]["code"], "bundle_conflict")
+            self.assertTrue(resp.structured_content["error"]["retryable"])
+
+            runner_git = FakeRunner(
+                command_result(3, stderr="ERROR: git CLI is required for artifact history bundles\n")
+            )
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=runner_git, start_cwd=project))
+            resp = await self.call(
+                server, "artifact_sftp_publish",
+                {"project_path": str(project), "source_path": str(source), "slug": "report", "tool": "codex", "confirm": True},
+            )
+            self.assertTrue(resp.is_error)
+            self.assertEqual(resp.structured_content["error"]["code"], "git_missing")
+
+    async def test_list_inventory_handles_corrupt_bundle_and_mixed_mtime(self) -> None:
+        import os
+        import subprocess
+        import time
+
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp)
+            archive = project / "docs/artifacts/codex/private/mixed"
+            archive.mkdir(parents=True)
+            snap = archive / "mixed--2--20260815T100000Z.html"
+            snap.write_text("<html>old</html>", encoding="utf-8")
+            old_ts = time.time() - 3600
+            os.utime(snap, (old_ts, old_ts))
+            html = archive / "index.html"
+            html.write_text("<html>v5</html>", encoding="utf-8")
+            bundle = archive / "history.bundle"
+            helper = ROOT / "skills/artifact-sftp/scripts/history_bundle.py"
+            subprocess.run(
+                [sys.executable, str(helper), "commit", str(html), str(bundle), "5", "20261222T010000Z"],
+                env=dict(os.environ, ARTIFACT_SFTP_MCP_CALL="1"),
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+
+            corrupt_dir = project / "docs/artifacts/codex/private/corrupt"
+            corrupt_dir.mkdir(parents=True)
+            (corrupt_dir / "index.html").write_text("<html>c</html>", encoding="utf-8")
+            (corrupt_dir / "history.bundle").write_bytes(b"corrupt")
+
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(), start_cwd=project))
+            resp = await self.call(server, "artifact_sftp_list", {"project_path": str(project)})
+            self.assertFalse(resp.is_error)
+            by_slug = {item["slug"]: item for item in resp.structured_content["result"]["artifacts"]}
+            self.assertEqual(by_slug["mixed"]["latest_version"], 5)
+            self.assertGreater(by_slug["mixed"]["mtime"], int(old_ts))
+            self.assertEqual(by_slug["corrupt"]["latest_version"], 1)
+            self.assertIsNone(by_slug["corrupt"]["history_bundle_version"])
+        self.assertIsNone(HISTORY_BUNDLE_PATH_RE.match("history-bundle: docs/artifacts/codex/private/report/history.bundle"))
 
 
 if __name__ == "__main__":

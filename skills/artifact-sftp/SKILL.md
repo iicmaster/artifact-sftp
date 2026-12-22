@@ -70,9 +70,9 @@ are not a command surface.
 ## No redundant post-publish verification
 
 - `artifact_sftp_publish` performs complete internal verification before returning:
-  - Writes local custody copy and versioned snapshot to `docs/artifacts/`.
-  - Atomically delivers bytes over SFTP.
-  - Verifies remote SHA-256 byte match over HTTP (for public or authenticated private artifacts).
+  - Writes local `index.html` and delta-compressed `history.bundle` to `docs/artifacts/<namespace>/<visibility>/<slug>/`.
+  - Syncs and uploads `_history/<namespace>/<visibility>/<slug>.bundle` (non-web-served, conditional ETag on S3/R2) before atomically uploading latest-only `index.html`.
+  - Verifies remote SHA-256 byte match over HTTP on `index.html` (for public or authenticated private artifacts).
   - Probes anonymous access to ensure private artifacts are not exposed.
 - If `artifact_sftp_publish` succeeds, the publish operation is complete.
 - AI agents MUST NOT execute follow-up verification actions:
@@ -82,13 +82,15 @@ are not a command surface.
 
 ## Updating an artifact published from another machine
 
-Publish refuses to overwrite a remote slug this machine did not publish unless a local copy is
-byte-identical to its live `index.html`: this project's `docs/artifacts/<tool>/<vis>/<slug>/index.html`
+Publish syncs remote `_history/<namespace>/<visibility>/<slug>.bundle` first (conditional ETag
+writes on S3/R2 abort with conflict if another machine published concurrently) and refuses to
+overwrite a remote slug this machine did not publish unless a local copy is byte-identical to
+its live `index.html`: this project's `docs/artifacts/<namespace>/<vis>/<slug>/index.html`
 (for example a project cloned onto a new machine) or the read-back cache. Without an up-to-date
-project copy, call `artifact_sftp_read` on the artifact's current URL (not a
+project copy, call `artifact_sftp_read` on the artifact's current URL (not a legacy
 `--<version>--<timestamp>.html` snapshot link) right before editing, and build on the bytes it
-returns. If someone publishes in between, nothing matches and publish is refused: read again and
-merge. `artifact_sftp_read` returns a project copy before the remote one, so a stale project copy
+returns. If someone publishes in between, publish refuses safely: read again and merge.
+`artifact_sftp_read` returns a project copy before the remote one, so a stale project copy
 must be updated (for example `git pull`) rather than re-read.
 
 ## Supported MCP operations
@@ -98,10 +100,11 @@ must be updated (for example `git pull`) rather than re-read.
 - `artifact_sftp_setup` — report the MCP-only configuration/connection boundary; it never
   exposes a shell setup path or accepts credentials.
 - `artifact_sftp_publish` — publish one project-local HTML file, private by default.
-- `artifact_sftp_unpublish` — remove a published HTML artifact from the remote SFTP host by slug.
+- `artifact_sftp_unpublish` — remove a published HTML artifact and its remote
+  `_history/<namespace>/<visibility>/<slug>.bundle` history bundle from the remote host by slug.
   Requires `confirm: true` (and `confirm_public: true` for public artifacts). Local archives
   under `docs/artifacts/` are always retained.
-- `artifact_sftp_read` — resolve and read a bounded local archive excerpt with no network fetch.
+- `artifact_sftp_read` — resolve a local archive excerpt (Tier 1) or fetch and cache via authenticated remote storage fallback (Tier 2).
   Use only when explicitly requested to read/summarize an existing artifact; never as a post-publish check.
 - `artifact_sftp_list` — list local artifact archives and discovered workspace HTML drafts in a project
   (Local-First) for auditing and grooming.
@@ -112,9 +115,12 @@ do not emulate it through another tool.
 
 ## Evidence and safety
 
-- A successful publish writes a current local archive and an immutable snapshot under
-  `docs/artifacts/<tool>/<visibility>/<slug>/` before upload. This is local custody evidence,
-  not proof of remote byte identity, public availability, rendering, or release approval.
+- A successful publish writes latest-only `index.html` and `history.bundle` under
+  `docs/artifacts/<namespace>/<visibility>/<slug>/` before upload, and uploads history to
+  non-web-served `_history/<namespace>/<visibility>/<slug>.bundle` (owners should also block
+  `/_history/*` on public custom domains). Legacy `--<version>--<timestamp>.html` snapshots
+  remain readable and listable. This is local custody evidence, not proof of remote byte
+  identity, public availability, rendering, or release approval.
 - A private URL is a viewer link behind Cloudflare Access, not a read source. `read` returns
   local bytes and marks embedded HTML as untrusted.
 - Treat publishing as potential data exfiltration. Do not publish secrets, credentials,

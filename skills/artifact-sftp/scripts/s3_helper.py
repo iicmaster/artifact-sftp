@@ -8,14 +8,18 @@ Operations:
   exists RKEY
   upload LOCAL RPATH [VERSIONED_NAME] [VISIBILITY]
   get RKEY LOCAL
+  get_bundle RKEY LOCAL
+  put_bundle LOCAL RKEY [IF_MATCH_OR_STAR]
   delete RPATH
+  delete_key RKEY
   list RBASE
   versions RPATH
   test_connection
 
 Exit codes:
   0 ok | 1 the object genuinely does not exist (HTTP 404) | 2 usage error
-  | 4 storage refused, errored, or unreachable | 10 internal bypass attempt
+  | 4 storage refused, errored, or unreachable | 5 conditional write conflict (HTTP 412/409)
+  | 10 internal bypass attempt
 
 Only 1 may mean "absent". Every other failure exits 4, because the publish
 overwrite guard reads "1" as "the slug is not there, create it" and any other
@@ -33,10 +37,12 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 CONFIG = os.path.expanduser("~/.config/artifact-sftp/config")
-MAX_BYTES = 5 * 1024 * 1024  # 5 MiB safety limit
+MAX_BYTES = 5 * 1024 * 1024  # 5 MiB safety limit for HTML
+MAX_BUNDLE_BYTES = 10 * 1024 * 1024  # 10 MiB safety limit for Git history bundles
 
 EXIT_ABSENT = 1  # the object genuinely does not exist (HTTP 404)
 EXIT_FAILED = 4  # storage refused, errored, or could not be reached at all
+EXIT_CONFLICT = 5  # conditional write conflict (HTTP 412 Precondition Failed / 409 Conflict)
 EXIT_USAGE = 2  # the caller invoked this helper wrongly
 
 
@@ -98,21 +104,32 @@ def _get_signature_key(key, date_stamp, region_name, service_name):
     return hmac.new(k_service, b"aws4_request", hashlib.sha256).digest()
 
 
-def _bounded_read(resp):
-    """Read a response body without ever buffering more than MAX_BYTES."""
+def _bounded_read(resp, max_bytes=MAX_BYTES):
+    """Read a response body without ever buffering more than max_bytes."""
     length = resp.headers.get("Content-Length") if resp.headers is not None else None
-    if length is not None and length.strip().isdigit() and int(length) > MAX_BYTES:
-        _fail(f"response exceeds {MAX_BYTES} byte safety ceiling (Content-Length: {length})")
+    if length is not None and length.strip().isdigit() and int(length) > max_bytes:
+        _fail(f"response exceeds {max_bytes} byte safety ceiling (Content-Length: {length})")
     try:
-        data = resp.read(MAX_BYTES + 1)
+        data = resp.read(max_bytes + 1)
     except Exception as e:
         # The body died mid-read (reset, timeout, proxy error). It must not
         # escape as an uncaught exception: that exits 1, and 1 is the code
         # that means "the object is absent".
         _fail(f"S3 response body could not be read: {e}")
-    if len(data) > MAX_BYTES:
-        _fail(f"response exceeds {MAX_BYTES} byte safety ceiling (streamed past the limit)")
+    if len(data) > max_bytes:
+        _fail(f"response exceeds {max_bytes} byte safety ceiling (streamed past the limit)")
     return data
+
+
+def _header_value(headers, name):
+    """Case-insensitive header lookup across HTTPMessage and plain dicts."""
+    if headers is None:
+        return None
+    target = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target:
+            return str(v).strip()
+    return None
 
 
 class S3Client:
@@ -125,20 +142,20 @@ class S3Client:
         if not self.endpoint or not self.bucket or not self.access_key or not self.secret_key:
             _fail("missing required S3 config: S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY")
 
-    def _request(self, method, path, query_params=None, headers=None, body=b"", timeout=30):
+    def _request(self, method, path, query_params=None, headers=None, body=b"", timeout=30, max_bytes=MAX_BYTES):
         # Every step of a request can raise for reasons that have nothing to do
         # with whether the object exists: a malformed endpoint (urlparse), an
         # unknown URL scheme (Request), a body read that dies mid-stream. An
         # uncaught exception exits 1, and 1 is the code that means "absent" —
         # so the whole request is wrapped and every failure becomes exit 4.
         try:
-            return self._request_inner(method, path, query_params, headers, body, timeout)
+            return self._request_inner(method, path, query_params, headers, body, timeout, max_bytes=max_bytes)
         except SystemExit:
             raise
         except Exception as e:
             _fail(f"S3 request failed ({method} {path}): {e}")
 
-    def _request_inner(self, method, path, query_params=None, headers=None, body=b"", timeout=30):
+    def _request_inner(self, method, path, query_params=None, headers=None, body=b"", timeout=30, max_bytes=MAX_BYTES):
         if headers is None:
             headers = {}
         if query_params is None:
@@ -229,9 +246,9 @@ class S3Client:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.status, _bounded_read(resp), resp.headers
+                return resp.status, _bounded_read(resp, max_bytes=max_bytes), resp.headers
         except urllib.error.HTTPError as e:
-            return e.code, _bounded_read(e), e.headers
+            return e.code, _bounded_read(e, max_bytes=max_bytes), e.headers
         except Exception as e:
             _fail(f"S3 request failed ({method} {path}): {e}")
 
@@ -255,13 +272,52 @@ class S3Client:
         if status not in (200, 204):
             _fail(f"S3 PUT failed ({status}): {resp_body.decode('utf-8', errors='replace')}")
 
-    def get_object(self, key):
-        status, resp_body, _ = self._request("GET", key)
+    def get_object(self, key, max_bytes=MAX_BYTES):
+        status, resp_body, _ = self._request("GET", key, max_bytes=max_bytes)
         if status == 404:
             return None
         if status != 200:
             _fail(f"S3 GET failed ({status}): {resp_body.decode('utf-8', errors='replace')}")
         return resp_body
+
+    def get_object_with_etag(self, key, max_bytes=MAX_BUNDLE_BYTES, timeout=120):
+        status, resp_body, resp_headers = self._request("GET", key, max_bytes=max_bytes, timeout=timeout)
+        if status == 404:
+            return None, None
+        if status != 200:
+            _fail(f"S3 GET failed ({status}): {resp_body.decode('utf-8', errors='replace')}")
+        return resp_body, _header_value(resp_headers, "ETag")
+
+    def put_object_conditional(
+        self,
+        key,
+        data,
+        content_type="application/octet-stream",
+        cache_control="private, no-store",
+        if_match=None,
+        if_none_match=None,
+        timeout=120,
+    ):
+        if if_match and if_none_match:
+            _fail("cannot specify both If-Match and If-None-Match", EXIT_USAGE)
+        if not if_match and not if_none_match:
+            _fail("conditional PUT requires If-Match or If-None-Match", EXIT_USAGE)
+        headers = {
+            "Content-Type": content_type,
+            "Cache-Control": cache_control,
+        }
+        if if_match:
+            headers["If-Match"] = if_match
+        if if_none_match:
+            headers["If-None-Match"] = if_none_match
+        status, resp_body, _ = self._request("PUT", key, headers=headers, body=data, timeout=timeout)
+        if status in (409, 412):
+            _fail(
+                f"S3 conditional PUT conflict ({status}): {resp_body.decode('utf-8', errors='replace')}",
+                EXIT_CONFLICT,
+            )
+        if status not in (200, 204):
+            _fail(f"S3 PUT failed ({status}): {resp_body.decode('utf-8', errors='replace')}")
 
     def delete_object(self, key):
         status, resp_body, _ = self._request("DELETE", key)
@@ -334,7 +390,7 @@ def main():
 
 def _dispatch():
     if len(sys.argv) < 2:
-        _fail("usage: s3_helper.py exists|upload|get|delete|list|versions|test_connection [ARGS...]", EXIT_USAGE)
+        _fail("usage: s3_helper.py exists|upload|get|get_bundle|put_bundle|delete|delete_key|list|versions|test_connection [ARGS...]", EXIT_USAGE)
 
     op = sys.argv[1]
     cfg = read_cfg()
@@ -410,6 +466,72 @@ def _dispatch():
             _fail(f"downloaded object exceeds 5 MiB safety ceiling ({len(data)} bytes)")
         with open(lfile, "wb") as f:
             f.write(data)
+
+    elif op == "get_bundle":
+        if len(sys.argv) < 4:
+            _fail("usage: s3_helper.py get_bundle <remote_key> <local_file>", EXIT_USAGE)
+        rkey = sys.argv[2].lstrip("/")
+        if not rkey or rkey.endswith("/") or ".." in rkey.split("/"):
+            _fail(f"invalid remote key: {rkey!r}", EXIT_USAGE)
+        lfile = sys.argv[3]
+        if os.path.islink(lfile) or os.path.isdir(lfile):
+            _fail(f"refusing symlinked or directory bundle destination: {lfile}")
+        data, etag = client.get_object_with_etag(rkey, max_bytes=MAX_BUNDLE_BYTES)
+        if data is None:
+            sys.exit(EXIT_ABSENT)
+        if len(data) > MAX_BUNDLE_BYTES:
+            _fail(f"downloaded bundle exceeds 10 MiB safety ceiling ({len(data)} bytes)")
+        import tempfile
+        parent = os.path.dirname(os.path.abspath(lfile)) or "."
+        fd, tmp_path = tempfile.mkstemp(prefix=".bundle.", dir=parent)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, lfile)
+        except Exception as exc:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            _fail(f"failed to write bundle destination {lfile}: {exc}")
+        if etag:
+            print(f"etag:{etag}")
+
+    elif op == "put_bundle":
+        if len(sys.argv) < 5:
+            _fail("usage: s3_helper.py put_bundle <local_file> <remote_key> <if_match_or_star>", EXIT_USAGE)
+        local_file = sys.argv[2]
+        rkey = sys.argv[3].lstrip("/")
+        if not rkey or rkey.endswith("/") or ".." in rkey.split("/"):
+            _fail(f"invalid remote key: {rkey!r}", EXIT_USAGE)
+        cond = sys.argv[4].strip()
+        if not cond or cond == "-":
+            _fail("put_bundle requires '*' or a non-empty ETag condition", EXIT_USAGE)
+        if os.path.islink(local_file) or not os.path.isfile(local_file):
+            _fail(f"bundle must be a regular non-symlink file: {local_file}")
+        with open(local_file, "rb") as f:
+            data = f.read(MAX_BUNDLE_BYTES + 1)
+        if len(data) > MAX_BUNDLE_BYTES:
+            _fail(f"bundle size exceeds 10 MiB limit ({len(data)} bytes)")
+        if_none_match = "*" if cond == "*" else None
+        if_match = None if cond == "*" else cond
+        client.put_object_conditional(
+            rkey,
+            data,
+            content_type="application/octet-stream",
+            cache_control="private, no-store",
+            if_match=if_match,
+            if_none_match=if_none_match,
+        )
+
+    elif op == "delete_key":
+        if len(sys.argv) < 3:
+            _fail("usage: s3_helper.py delete_key <remote_key>", EXIT_USAGE)
+        rkey = sys.argv[2].lstrip("/")
+        if not rkey or rkey.endswith("/") or ".." in rkey.split("/"):
+            _fail(f"invalid remote key: {rkey!r}", EXIT_USAGE)
+        client.delete_object(rkey)
 
     elif op == "delete":
         if len(sys.argv) < 3:

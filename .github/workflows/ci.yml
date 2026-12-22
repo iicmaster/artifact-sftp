@@ -43,7 +43,7 @@ jobs:
             bash -n "$script"
           done < <(find skills -type f -name '*.sh' -print0)
           bash -n bin/artifact-sftp-mcp
-          python -m py_compile skills/artifact-sftp/scripts/sftp_helper.py
+          python -m py_compile skills/artifact-sftp/scripts/history_bundle.py skills/artifact-sftp/scripts/s3_helper.py skills/artifact-sftp/scripts/sftp_helper.py
           while IFS= read -r -d '' source; do
             python -m py_compile "$source"
           done < <(find src -type f -name '*.py' -print0)

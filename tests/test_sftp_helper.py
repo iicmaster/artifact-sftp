@@ -263,6 +263,66 @@ class HelperContractTests(unittest.TestCase):
         self.sftp.stat_map = {"": object()}
         self.run_op(["upload", __file__, "/tool/private/slug", "slug--1--x.html"])
 
+    def test_upload_with_dash_skips_snapshot(self):
+        puts = []
+        self.sftp.stat_map = {"": object()}
+        self.sftp.put = lambda local, remote: puts.append(remote)
+        self.run_op(["upload", __file__, "/tool/private/slug", "-"])
+        self.assertEqual(puts, ["/tool/private/slug/index.html.tmp"])
+
+    def test_upload_file_atomic_and_delete_file_idempotent(self):
+        puts, renames, removes, chmods = [], [], [], []
+        self.sftp.stat_map = {"": object()}
+        self.sftp.putfo = lambda flo, remote: puts.append((remote, flo.read()))
+        self.sftp.chmod = lambda p, m: chmods.append((p, m))
+        self.sftp.rename = lambda a, b: renames.append((a, b))
+        self.sftp.remove = lambda p: removes.append(p)
+        self.run_op(["upload_file", __file__, "/_history/tool/private/slug.bundle"])
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0][0], "/_history/tool/private/slug.bundle.tmp")
+        self.assertEqual(chmods, [("/_history/tool/private/slug.bundle.tmp", 0o600)])
+        self.assertEqual(renames, [("/_history/tool/private/slug.bundle.tmp", "/_history/tool/private/slug.bundle")])
+        self.run_op(["delete_file", "/_history/tool/private/slug.bundle"])
+        self.assertIn("/_history/tool/private/slug.bundle", removes)
+
+        # ENOENT on delete_file -> idempotent exit 0
+        self.sftp.remove = lambda p: (_ for _ in ()).throw(IOError(errno.ENOENT, "No such file or directory"))
+        self.run_op(["delete_file", "/_history/tool/private/missing.bundle"])
+
+        # EACCES on delete_file -> exit 4
+        self.sftp.remove = lambda p: (_ for _ in ()).throw(IOError(errno.EACCES, "Permission denied"))
+        self.assert_exit(["delete_file", "/_history/tool/private/denied.bundle"], 4)
+
+    def test_upload_file_prefers_posix_rename_and_rejects_bad_rfile(self):
+        posix_renames = []
+        self.sftp.stat_map = {"": object()}
+        self.sftp.putfo = lambda flo, remote: None
+        self.sftp.posix_rename = lambda a, b: posix_renames.append((a, b))
+        self.run_op(["upload_file", __file__, "/_history/tool/private/slug.bundle"])
+        self.assertEqual(posix_renames, [("/_history/tool/private/slug.bundle.tmp", "/_history/tool/private/slug.bundle")])
+        self.assert_exit(["upload_file", __file__, "/_history/../evil.bundle"], 2)
+        self.assert_exit(["delete_file", "/_history/dir/"], 2)
+
+    def test_get_rejects_oversized_remote_bundle_before_transfer(self):
+        self.sftp.stat_map = {
+            "/_history/tool/private/huge.bundle": types.SimpleNamespace(st_size=self.helper.MAX_BUNDLE_BYTES + 1)
+        }
+        called = []
+        self.sftp.get = lambda r, l: called.append((r, l))
+        self.assert_exit(["get", "/_history/tool/private/huge.bundle", "/tmp/x"], 4)
+        self.assertEqual(called, [])
+
+    def test_upload_file_rejects_oversized_and_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            big = os.path.join(tmp, "big.bundle")
+            with open(big, "wb") as handle:
+                handle.seek(self.helper.MAX_BUNDLE_BYTES)
+                handle.write(b"\x00")
+            self.assert_exit(["upload_file", big, "/_history/tool/private/big.bundle"], 4)
+            sym = os.path.join(tmp, "sym.bundle")
+            os.symlink(big, sym)
+            self.assert_exit(["upload_file", sym, "/_history/tool/private/sym.bundle"], 4)
+
     # ---- usage / unknown op / guard ----
 
     def test_usage_exits_2(self):
