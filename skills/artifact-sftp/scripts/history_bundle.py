@@ -7,9 +7,10 @@ operation runs inside a disposable temp directory and never touches the
 caller's project `.git`.
 
 Operations:
-  inspect BUNDLE
-  commit  HTML OUT_BUNDLE VERSION TIMESTAMP [EXISTING_BUNDLE]
-  extract BUNDLE VERSION_OR_LATEST OUT_HTML
+  inspect       BUNDLE
+  commit        HTML OUT_BUNDLE VERSION TIMESTAMP [EXISTING_BUNDLE]
+  extract       BUNDLE VERSION_OR_LATEST OUT_HTML
+  import-series MANIFEST_JSON OUT_BUNDLE [EXISTING_BUNDLE]
 
 Exit codes:
   0 ok | 2 usage error | 4 failed/rejected | 10 outside the MCP adapter
@@ -17,6 +18,8 @@ Exit codes:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -420,9 +423,183 @@ def op_extract(bundle_arg: str, target_arg: str, out_html_arg: str) -> None:
         print(f"size: {len(data)}")
 
 
+def _extract_version_entries(
+    git_bin: str,
+    repo_dir: Path,
+    env: dict[str, str],
+) -> list[tuple[int, str, bytes]]:
+    log_res = _run_git(git_bin, ["log", "--reverse", "--format=%H\t%aI\t%s", BRANCH_REF], cwd=repo_dir, env=env)
+    if log_res.returncode != 0:
+        _fail(f"git log failed: {log_res.stderr.decode('utf-8', errors='replace').strip()}")
+    entries: list[tuple[int, str, bytes]] = []
+    for line in log_res.stdout.decode("utf-8", errors="replace").splitlines():
+        if not line:
+            continue
+        parts = line.split("\t", 2)
+        if len(parts) < 3:
+            continue
+        commit_sha, author_iso, subject = parts
+        ver = _parse_version_from_subject(subject)
+        if ver < 1:
+            _fail(f"bundle contains commit without valid vN version prefix: {subject!r}")
+        subject_parts = subject.strip().split(None, 1)
+        ts = subject_parts[1] if len(subject_parts) > 1 else author_iso.strip()
+        data = _read_blob_from_commit(git_bin, repo_dir, commit_sha, env)
+        entries.append((ver, ts, data))
+    if not entries:
+        _fail("bundle contains no commits")
+    return entries
+
+
+def _read_blob_from_commit(
+    git_bin: str,
+    repo_dir: Path,
+    commit_sha: str,
+    env: dict[str, str],
+) -> bytes:
+    tree_res = _run_git(git_bin, ["ls-tree", commit_sha, "--", "index.html"], cwd=repo_dir, env=env)
+    if tree_res.returncode != 0:
+        _fail(f"could not inspect index.html in {commit_sha}")
+    tree_line = tree_res.stdout.decode("utf-8", errors="replace").strip()
+    if not tree_line:
+        _fail(f"index.html not found in {commit_sha}")
+    tree_parts = tree_line.split(None, 3)
+    if len(tree_parts) < 3 or tree_parts[0] != "100644" or tree_parts[1] != "blob":
+        _fail(f"refusing non-regular index.html entry in {commit_sha} (mode {tree_parts[0] if tree_parts else 'unknown'})")
+
+    size_res = _run_git(git_bin, ["cat-file", "-s", f"{commit_sha}:index.html"], cwd=repo_dir, env=env)
+    if size_res.returncode != 0:
+        _fail(f"could not check index.html size in {commit_sha}")
+    raw_size = size_res.stdout.decode("utf-8", errors="replace").strip()
+    if not raw_size.isdigit():
+        _fail(f"invalid index.html size reported for {commit_sha}")
+    if int(raw_size) > MAX_HTML_BYTES:
+        _fail(f"extracted index.html exceeds {MAX_HTML_BYTES} byte safety ceiling ({raw_size} bytes)")
+
+    show_res = _run_git(git_bin, ["show", f"{commit_sha}:index.html"], cwd=repo_dir, env=env)
+    if show_res.returncode != 0:
+        _fail(f"could not extract index.html from {commit_sha}: {show_res.stderr.decode('utf-8', errors='replace').strip()}")
+    data = show_res.stdout
+    if len(data) > MAX_HTML_BYTES:
+        _fail(f"extracted index.html exceeds {MAX_HTML_BYTES} byte safety ceiling ({len(data)} bytes)")
+    return data
+
+
+def op_import_series(manifest_arg: str, out_bundle_arg: str, existing_bundle_arg: str | None = None) -> None:
+    git_bin = _require_git()
+    manifest_path = _validate_regular_input(manifest_arg, "manifest json", MAX_HTML_BYTES)
+    out_bundle = _validate_output_target(out_bundle_arg, "output bundle")
+
+    try:
+        raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        _fail(f"invalid manifest json: {exc}", EXIT_USAGE)
+    if not isinstance(raw_manifest, list):
+        _fail("manifest json must be a JSON array", EXIT_USAGE)
+
+    existing_bundle: Path | None = None
+    if existing_bundle_arg and existing_bundle_arg != "-":
+        existing_bundle = _validate_regular_input(existing_bundle_arg, "existing bundle", MAX_BUNDLE_BYTES)
+
+    merged: dict[int, tuple[int, str, bytes]] = {}
+    for entry in raw_manifest:
+        if not isinstance(entry, dict):
+            _fail("manifest entry must be an object", EXIT_USAGE)
+        ver_raw = entry.get("version")
+        ts_raw = entry.get("timestamp")
+        path_raw = entry.get("path")
+        if type(ver_raw) is not int or ver_raw < 1 or ver_raw > MAX_VERSION:
+            _fail(f"invalid manifest version: {ver_raw!r}", EXIT_USAGE)
+        if not isinstance(ts_raw, str) or not ts_raw.strip():
+            _fail(f"invalid manifest timestamp for v{ver_raw}", EXIT_USAGE)
+        if not isinstance(path_raw, str) or not path_raw:
+            _fail(f"invalid manifest path for v{ver_raw}", EXIT_USAGE)
+        _iso_git_date(ts_raw)
+        html_path = _validate_regular_input(path_raw, f"snapshot v{ver_raw}", MAX_HTML_BYTES)
+        with open(html_path, "rb") as handle:
+            html_bytes = handle.read(MAX_HTML_BYTES + 1)
+        if len(html_bytes) > MAX_HTML_BYTES:
+            _fail(f"snapshot v{ver_raw} exceeds {MAX_HTML_BYTES} byte safety ceiling")
+        merged[ver_raw] = (ver_raw, ts_raw.strip(), html_bytes)
+
+    with tempfile.TemporaryDirectory(prefix="artifact-bundle-import-") as tmp:
+        tmp_root = Path(tmp)
+        home_dir = tmp_root / "home"
+        home_dir.mkdir()
+        base_env = _git_env(home_dir)
+
+        if existing_bundle is not None:
+            ex_dir = tmp_root / "existing-repo"
+            ex_dir.mkdir()
+            _init_repo(git_bin, ex_dir, base_env)
+            _verify_and_fetch_bundle(git_bin, ex_dir, existing_bundle, base_env)
+            # Existing bundle entries win on duplicate version so already-committed history stays immutable.
+            for ver, ts, data in _extract_version_entries(git_bin, ex_dir, base_env):
+                merged[ver] = (ver, ts, data)
+
+        if not merged:
+            _fail("no versions available to import into bundle", EXIT_USAGE)
+
+        ordered = sorted(merged.values(), key=lambda item: (item[0], item[1]))
+        expected_hashes: dict[int, str] = {}
+
+        repo_dir = tmp_root / "build-repo"
+        repo_dir.mkdir()
+        _init_repo(git_bin, repo_dir, base_env)
+        for ver, ts, data in ordered:
+            commit_date = _iso_git_date(ts)
+            env = _git_env(home_dir, commit_date=commit_date)
+            target = repo_dir / "index.html"
+            if target.is_symlink():
+                target.unlink()
+            target.write_bytes(data)
+            add_res = _run_git(git_bin, ["add", "--", "index.html"], cwd=repo_dir, env=env)
+            if add_res.returncode != 0:
+                _fail(f"git add failed for v{ver}: {add_res.stderr.decode('utf-8', errors='replace').strip()}")
+            commit_res = _run_git(git_bin, ["commit", "-q", "--allow-empty", "-m", f"v{ver} {ts}"], cwd=repo_dir, env=env)
+            if commit_res.returncode != 0:
+                _fail(f"git commit failed for v{ver}: {commit_res.stderr.decode('utf-8', errors='replace').strip()}")
+            expected_hashes[ver] = hashlib.sha256(data).hexdigest()
+
+        tmp_bundle = tmp_root / "out.bundle"
+        bundle_res = _run_git(git_bin, ["bundle", "create", str(tmp_bundle), BRANCH_REF], cwd=repo_dir, env=base_env)
+        if bundle_res.returncode != 0:
+            _fail(f"git bundle create failed: {bundle_res.stderr.decode('utf-8', errors='replace').strip()}")
+
+        bundle_size = tmp_bundle.stat().st_size
+        if bundle_size > MAX_BUNDLE_BYTES:
+            _fail(f"bundle exceeds {MAX_BUNDLE_BYTES} byte safety ceiling ({bundle_size} bytes)")
+
+        # Mandatory SHA-256 round-trip verification in a fresh repo before install.
+        verify_dir = tmp_root / "verify-repo"
+        verify_dir.mkdir()
+        _init_repo(git_bin, verify_dir, base_env)
+        _verify_and_fetch_bundle(git_bin, verify_dir, tmp_bundle, base_env)
+        actual_entries = _extract_version_entries(git_bin, verify_dir, base_env)
+        if len(actual_entries) != len(ordered):
+            _fail(f"bundle round-trip commit count mismatch: expected {len(ordered)}, got {len(actual_entries)}")
+        for ver, _ts, data in actual_entries:
+            got_hash = hashlib.sha256(data).hexdigest()
+            if expected_hashes.get(ver) != got_hash:
+                _fail(f"bundle round-trip sha256 mismatch for v{ver}")
+
+        with open(tmp_bundle, "rb") as handle:
+            bundle_bytes = handle.read(MAX_BUNDLE_BYTES + 1)
+        if len(bundle_bytes) > MAX_BUNDLE_BYTES:
+            _fail(f"bundle exceeds {MAX_BUNDLE_BYTES} byte safety ceiling ({len(bundle_bytes)} bytes)")
+        _atomic_write_bytes(out_bundle, bundle_bytes, mode=0o600)
+
+        print(json.dumps({
+            "versions": [item[0] for item in ordered],
+            "latest_version": ordered[-1][0],
+            "commits": len(ordered),
+            "size": len(bundle_bytes),
+        }))
+
+
 def _dispatch() -> None:
     if len(sys.argv) < 2:
-        _fail("usage: history_bundle.py inspect|commit|extract [ARGS...]", EXIT_USAGE)
+        _fail("usage: history_bundle.py inspect|commit|extract|import-series [ARGS...]", EXIT_USAGE)
 
     op = sys.argv[1]
     if op == "inspect":
@@ -438,6 +615,11 @@ def _dispatch() -> None:
         if len(sys.argv) != 5:
             _fail("usage: history_bundle.py extract <bundle> <version|latest> <out_html>", EXIT_USAGE)
         op_extract(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif op == "import-series":
+        if len(sys.argv) not in (4, 5):
+            _fail("usage: history_bundle.py import-series <manifest_json> <out_bundle> [existing_bundle]", EXIT_USAGE)
+        existing = sys.argv[4] if len(sys.argv) == 5 else None
+        op_import_series(sys.argv[2], sys.argv[3], existing)
     else:
         _fail(f"unknown op: {op}", EXIT_USAGE)
 

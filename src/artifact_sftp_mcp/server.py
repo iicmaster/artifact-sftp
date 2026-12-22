@@ -203,6 +203,42 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
             )
         )  # type: ignore[return-value]
 
+    @server.tool(
+        name="artifact_sftp_migrate",
+        title="Migrate legacy HTML snapshots to Git history bundles",
+        description=(
+            "Compact legacy <slug>--<version>--<timestamp>.html snapshot files into a SHA-256-verified "
+            "Git history bundle (history.bundle locally and _history/<namespace>/<visibility>/<slug>.bundle remotely), "
+            "then remove duplicate legacy snapshots while keeping index.html intact. Preview with dry_run=true first; "
+            "real migration requires confirm=true (and confirm_public=true when migrating public artifacts remotely)."
+        ),
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True),
+    )
+    def migrate(
+        project_path: str,
+        slug: str | None = None,
+        tool: str | None = None,
+        project: str | None = None,
+        visibility: str | None = None,
+        include_remote: bool = True,
+        dry_run: bool = False,
+        confirm: bool = False,
+        confirm_public: bool = False,
+    ) -> ToolOutput:
+        return _tool_result(
+            adapter.migrate(
+                project_path=project_path,
+                slug=slug,
+                tool=tool,
+                project=project,
+                visibility=visibility,
+                include_remote=include_remote,
+                dry_run=dry_run,
+                confirm=confirm,
+                confirm_public=confirm_public,
+            )
+        )  # type: ignore[return-value]
+
     return server
 
 

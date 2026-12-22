@@ -306,6 +306,54 @@ class HistoryBundleTests(unittest.TestCase):
             self.assertEqual(rcom.returncode, 0, rcom.stderr)
             self.assertEqual(victim.read_text(encoding="utf-8"), "ORIGINAL")
 
+    def test_import_series_fresh_and_hybrid_merge_with_sha256_verify(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v1 = root / "v1.html"
+            v2 = root / "v2.html"
+            v2_alt = root / "v2-alt.html"
+            v3 = root / "v3.html"
+            v1.write_text("<html>v1 สวัสดี</html>", encoding="utf-8")
+            v2.write_text("<html>v2</html>", encoding="utf-8")
+            v2_alt.write_text("<html>v2-legacy-should-lose</html>", encoding="utf-8")
+            v3.write_text("<html>v3</html>", encoding="utf-8")
+
+            # Seed an existing bundle at v2 & v3
+            existing = root / "existing.bundle"
+            self.assertEqual(_run_cli("commit", str(v2), str(existing), "2", "20261222T020000Z").returncode, 0)
+            self.assertEqual(_run_cli("commit", str(v3), str(existing), "3", "20261222T030000Z", str(existing)).returncode, 0)
+
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps([
+                {"version": 1, "timestamp": "20261222T010000Z", "path": str(v1)},
+                {"version": 2, "timestamp": "20261222T020000Z", "path": str(v2_alt)},
+            ]), encoding="utf-8")
+            out_bundle = root / "merged.bundle"
+            res = _run_cli("import-series", str(manifest), str(out_bundle), str(existing))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            summary = json.loads(res.stdout)
+            self.assertEqual(summary["versions"], [1, 2, 3])
+            self.assertEqual(summary["latest_version"], 3)
+            self.assertEqual(summary["commits"], 3)
+
+            # Verify existing bundle entry won for v2 and v1/v3 match byte-for-byte
+            for ver, want in ((1, v1.read_bytes()), (2, v2.read_bytes()), (3, v3.read_bytes())):
+                extracted = root / f"ex-{ver}.html"
+                r = _run_cli("extract", str(out_bundle), str(ver), str(extracted))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(extracted.read_bytes(), want)
+
+            # Symlink in manifest is rejected
+            sym = root / "sym.html"
+            sym.symlink_to(v1)
+            bad_manifest = root / "bad.json"
+            bad_manifest.write_text(json.dumps([
+                {"version": 1, "timestamp": "20261222T010000Z", "path": str(sym)},
+            ]), encoding="utf-8")
+            self.assertEqual(_run_cli("import-series", str(bad_manifest), str(root / "bad.bundle")).returncode, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

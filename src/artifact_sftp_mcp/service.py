@@ -925,6 +925,183 @@ class ArtifactSftpService:
             ToolOutput(ok=True, operation="list", exit_code=0, result=result)
         )
 
+    def migrate(
+        self,
+        *,
+        project_path: str,
+        slug: str | None = None,
+        tool: str | None = None,
+        project: str | None = None,
+        visibility: str | None = None,
+        include_remote: bool = True,
+        dry_run: bool = False,
+        confirm: bool = False,
+        confirm_public: bool = False,
+    ) -> ServiceResponse:
+        """Compact legacy --<v>--<ts>.html snapshots into verified Git history bundles."""
+
+        project_arg = project
+        project_dir = self._project(project_path, "migrate")
+        if isinstance(project_dir, ServiceResponse):
+            return project_dir
+        if slug is not None and not SLUG_RE.fullmatch(slug):
+            return self._error(
+                "migrate", 2, "invalid_slug",
+                "Slug must match the Artifact SFTP slug format.",
+                "Use 1–63 lowercase letters, digits, and single hyphens.",
+            )
+        if tool is not None and tool not in TOOLS:
+            return self._error(
+                "migrate", 2, "invalid_tool",
+                "Tool must be codex, openclaw, or claude.",
+                "Choose one supported runtime namespace or omit the filter.",
+            )
+        if visibility is not None and visibility not in VISIBILITIES:
+            return self._error(
+                "migrate", 2, "invalid_visibility",
+                "Visibility must be private or public.",
+                "Use private or public, or omit to inspect both.",
+            )
+        bound = self._workspace_project(project_dir, "migrate")
+        if isinstance(bound, ServiceResponse):
+            return bound
+        project_id: str | None = project_arg or (bound if tool is None else None)
+        if project_arg and bound and project_arg != bound:
+            return self._error(
+                "migrate", 2, "project_conflict",
+                "The project argument does not match the workspace binding in .artifact-sftp.json.",
+                "Use one value for both, or update the workspace binding deliberately.",
+            )
+        if project_id is not None and not SLUG_RE.fullmatch(project_id):
+            return self._error(
+                "migrate", 2, "invalid_project",
+                "Project must match the Artifact SFTP slug format.",
+                "Use 1–63 lowercase letters, digits, and single hyphens (no leading/trailing hyphen).",
+            )
+        if not dry_run and not confirm:
+            return self._error(
+                "migrate", None, "confirmation_required",
+                "Migration replaces legacy duplicate snapshot files with history.bundle (and updates remote storage when include_remote=true).",
+                "Preview with dry_run=true first, then call again with confirm=true after approval.",
+            )
+        if include_remote and visibility == "public" and not dry_run and not confirm_public:
+            return self._error(
+                "migrate", None, "public_confirmation_required",
+                "Remote migration of public artifacts modifies remote history and removes remote legacy snapshot files.",
+                "Obtain explicit approval and call again with confirm_public=true.",
+            )
+
+        script = self._script("skills/artifact-sftp/scripts/migrate_history.py")
+        if isinstance(script, ServiceResponse):
+            return script
+        argv = [sys.executable, str(script), "--project-path", str(project_dir)]
+        if slug is not None:
+            argv.extend(["--slug", slug])
+        if project_id is not None:
+            argv.extend(["--project", project_id])
+        elif tool is not None:
+            argv.extend(["--tool", tool])
+        if visibility is not None:
+            argv.extend(["--visibility", visibility])
+        if not include_remote:
+            argv.append("--local-only")
+        if dry_run:
+            argv.append("--dry-run")
+        if confirm_public:
+            argv.append("--confirm-public")
+
+        command = self.runner.run(argv, cwd=project_dir, timeout=300)
+        if command.timed_out or command.spawn_error:
+            return self._server_failure("migrate", command)
+
+        raw_stdout = command.stdout.strip()
+        parsed: dict[str, object] | None = None
+        if raw_stdout:
+            try:
+                loaded = json.loads(raw_stdout.splitlines()[-1])
+                if isinstance(loaded, dict):
+                    parsed = loaded
+            except ValueError:
+                parsed = None
+
+        if parsed is None:
+            return self._error(
+                "migrate", command.returncode, "migrate_contract_error",
+                "Migration helper did not return valid structured JSON output.",
+                "Stop and ask the MCP owner to inspect the migration helper before retrying.",
+            )
+
+        if command.returncode == 0 and parsed.get("ok") is True:
+            return ServiceResponse(
+                ToolOutput(ok=True, operation="migrate", exit_code=0, result=parsed)
+            )
+
+        err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else {}
+        err_code = str(err_obj.get("code") or "")
+        err_msg = str(err_obj.get("message") or "")
+        if not err_code:
+            items = parsed.get("items")
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and item.get("status") == "failed":
+                        err_code = str(item.get("error_code") or "remote_operation_failed")
+                        err_msg = str(item.get("error") or "One or more artifacts failed migration.")
+                        break
+        mapping = {
+            "public_confirmation_required": (
+                "public_confirmation_required",
+                err_msg or "Public artifacts require confirm_public=true before remote migration.",
+                "Obtain explicit approval for public artifacts and call again with confirm_public=true.",
+                False,
+            ),
+            "git_missing": (
+                "git_missing",
+                err_msg or "The git CLI is required for artifact history bundles.",
+                "Install git on the MCP host and retry migration.",
+                False,
+            ),
+            "config_or_auth_failed": (
+                "config_or_auth_failed",
+                err_msg or "Artifact SFTP configuration or authentication is not ready.",
+                "Call artifact_sftp_status and stop; an MCP owner must provision the environment out of band.",
+                False,
+            ),
+            "bundle_conflict": (
+                "bundle_conflict",
+                err_msg or "Another publish updated the remote history bundle concurrently.",
+                "Retry migration so it re-syncs the latest remote bundle before removing legacy snapshots.",
+                True,
+            ),
+            "invalid_slug": ("invalid_slug", err_msg or "Invalid slug.", "Correct the slug argument and retry.", False),
+            "invalid_tool": ("invalid_tool", err_msg or "Invalid tool.", "Correct the tool argument and retry.", False),
+            "invalid_project": ("invalid_project", err_msg or "Invalid project.", "Correct the project argument and retry.", False),
+            "invalid_visibility": ("invalid_visibility", err_msg or "Invalid visibility.", "Correct the visibility argument and retry.", False),
+        }
+        code, message, recovery, retryable = mapping.get(
+            err_code,
+            (
+                err_code or "migrate_failed",
+                err_msg or "Legacy snapshot migration failed; unmigrated legacy files were kept intact.",
+                "Inspect the item details, resolve the failure, and retry migration safely.",
+                err_code in {"remote_operation_failed", "bundle_conflict"},
+            ),
+        )
+        return ServiceResponse(
+            ToolOutput(
+                ok=False,
+                operation="migrate",
+                exit_code=command.returncode,
+                result=parsed,
+                error=ErrorDetail(
+                    code=code,
+                    message=message,
+                    retryable=retryable,
+                    recovery=recovery,
+                ),
+            ),
+            is_error=True,
+        )
+
     def read(
         self,
         *,

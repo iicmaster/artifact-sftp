@@ -12,7 +12,7 @@ refactors candidate sources, and seamlessly publishes upgraded versioned snapsho
 
 ## Mandatory Routing & Invariants
 
-1. **MCP-only routing:** Use only `artifact_sftp_*` MCP tools (`artifact_sftp_list`, `artifact_sftp_publish`, `artifact_sftp_unpublish`, `artifact_sftp_read`).
+1. **MCP-only routing:** Use only `artifact_sftp_*` MCP tools (`artifact_sftp_list`, `artifact_sftp_publish`, `artifact_sftp_unpublish`, `artifact_sftp_read`, `artifact_sftp_migrate`).
 2. **Local-First Invariant:** Always begin by discovering local custody in `docs/artifacts/` and workspace drafts with `artifact_sftp_list`.
 3. **Mandatory Audit Hard Gate (`artifact-audit` — CANNOT BYPASS):** The AI agent **MUST** execute Stage 2 (`artifact-audit`) and render the 5-dimension quality matrix for discovered artifacts before presenting modernization proposals. Publishing upgraded versions strictly requires a 🟢 **PASS** (or 🟡 **WARN**) pre-flight gate clearance in Stage 5.
 4. **Workspace Source Custody:** Apply modernizations to local workspace source documents before publishing so project version control (Git) retains full change provenance.
@@ -152,4 +152,5 @@ Once confirmed, execute publication via MCP:
 - The publisher automatically updates `docs/artifacts/<namespace>/<vis>/<slug>/index.html` and commits the new version into `history.bundle` (synced to non-web-served `_history/<namespace>/<vis>/<slug>.bundle`). No duplicate `--<version>--<timestamp>.html` snapshot is created.
 - Report the published URL, assigned version number, and updated health status to the user.
 - **Do not execute redundant read/verify calls.** The publication is complete and verified.
+- **Legacy snapshot compaction:** When `artifact_sftp_list` reports legacy `snapshot_count > 0`, propose `artifact_sftp_migrate` with `dry_run: true` first, then run with `confirm: true` (plus `confirm_public: true` for public remote migrations) after user approval to compact duplicate snapshots into `history.bundle`.
 

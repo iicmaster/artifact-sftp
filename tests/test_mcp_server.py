@@ -110,6 +110,7 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
                 "artifact_sftp_unpublish",
                 "artifact_sftp_read",
                 "artifact_sftp_list",
+                "artifact_sftp_migrate",
             },
         )
         publish_properties = tools["artifact_sftp_publish"].input_schema["properties"]
@@ -138,6 +139,8 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(tools["artifact_sftp_unpublish"].annotations.open_world_hint)
         self.assertTrue(tools["artifact_sftp_status"].annotations.open_world_hint)
         self.assertTrue(tools["artifact_sftp_setup"].annotations.open_world_hint)
+        self.assertTrue(tools["artifact_sftp_migrate"].annotations.destructive_hint)
+        self.assertTrue(tools["artifact_sftp_migrate"].annotations.open_world_hint)
 
     async def test_tool_names_satisfy_host_identifier_and_length_rules(self) -> None:
         # Antigravity validates exposed names as ``mcp_<serverName>_<tool>``
@@ -1344,6 +1347,81 @@ class HistoryBundleServiceEdgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(by_slug["mixed"]["mtime"], int(old_ts))
             self.assertEqual(by_slug["corrupt"]["latest_version"], 1)
             self.assertIsNone(by_slug["corrupt"]["history_bundle_version"])
+
+    async def test_migrate_confirmation_gates_and_results(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            project, _, _, _ = make_project(Path(temp))
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(), start_cwd=project))
+
+            # Missing confirm=true
+            resp = await self.call(server, "artifact_sftp_migrate", {"project_path": str(project)})
+            self.assertTrue(resp.is_error)
+            self.assertEqual(resp.structured_content["error"]["code"], "confirmation_required")
+
+            # Public remote migration missing confirm_public=true
+            resp_pub = await self.call(
+                server, "artifact_sftp_migrate",
+                {"project_path": str(project), "visibility": "public", "confirm": True},
+            )
+            self.assertTrue(resp_pub.is_error)
+            self.assertEqual(resp_pub.structured_content["error"]["code"], "public_confirmation_required")
+
+            # Wildcard public refusal from helper JSON
+            helper_pub_err = command_result(
+                2,
+                stdout='{"ok": false, "error": {"code": "public_confirmation_required", "message": "public matched"}}\n',
+            )
+            server_pub = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(helper_pub_err), start_cwd=project))
+            resp_wp = await self.call(
+                server_pub, "artifact_sftp_migrate",
+                {"project_path": str(project), "confirm": True},
+            )
+            self.assertTrue(resp_wp.is_error)
+            self.assertEqual(resp_wp.structured_content["error"]["code"], "public_confirmation_required")
+
+            # Dry-run succeeds without confirm=true
+            helper_dry = command_result(
+                0,
+                stdout='{"ok": true, "status": "dry_run", "dry_run": true, "include_remote": false, "migrated_count": 1, "failed_count": 0, "skipped_count": 0, "items": [{"slug": "report", "status": "would_migrate"}]}\n',
+            )
+            runner_dry = FakeRunner(helper_dry)
+            server_dry = build_server(ArtifactSftpService(plugin_root=ROOT, runner=runner_dry, start_cwd=project))
+            resp_dry = await self.call(
+                server_dry, "artifact_sftp_migrate",
+                {"project_path": str(project), "include_remote": False, "dry_run": True},
+            )
+            self.assertFalse(resp_dry.is_error)
+            self.assertEqual(resp_dry.structured_content["result"]["status"], "dry_run")
+            called_argv = runner_dry.calls[0][0]
+            self.assertIn("--local-only", called_argv)
+            self.assertIn("--dry-run", called_argv)
+
+            # Conflict failure maps to bundle_conflict (retryable)
+            helper_conf = command_result(
+                5,
+                stdout='{"ok": false, "status": "failed", "migrated_count": 0, "failed_count": 1, "items": [{"slug": "report", "status": "failed", "error_code": "bundle_conflict", "error": "etag mismatch"}]}\n',
+            )
+            server_conf = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(helper_conf), start_cwd=project))
+            resp_conf = await self.call(
+                server_conf, "artifact_sftp_migrate",
+                {"project_path": str(project), "confirm": True},
+            )
+            self.assertTrue(resp_conf.is_error)
+            self.assertEqual(resp_conf.structured_content["error"]["code"], "bundle_conflict")
+            self.assertTrue(resp_conf.structured_content["error"]["retryable"])
+
+            # Missing git maps to git_missing
+            helper_git = command_result(
+                3,
+                stdout='{"ok": false, "error": {"code": "git_missing", "message": "git missing"}}\n',
+            )
+            server_git = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(helper_git), start_cwd=project))
+            resp_git = await self.call(
+                server_git, "artifact_sftp_migrate",
+                {"project_path": str(project), "confirm": True},
+            )
+            self.assertTrue(resp_git.is_error)
+            self.assertEqual(resp_git.structured_content["error"]["code"], "git_missing")
         self.assertIsNone(HISTORY_BUNDLE_PATH_RE.match("history-bundle: docs/artifacts/codex/private/report/history.bundle"))
 
 

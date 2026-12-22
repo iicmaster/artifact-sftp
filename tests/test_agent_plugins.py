@@ -39,7 +39,7 @@ MCP_ONLY_SKILLS = {
     "artifact-sftp-setup": "artifact_sftp_status",
     "artifact-groom": "artifact_sftp_list",
 }
-INTERNAL_SCRIPT_NAMES = {"publish.sh", "read-artifact.sh", "setup.sh", "setup-wizard.sh"}
+INTERNAL_SCRIPT_NAMES = {"publish.sh", "read-artifact.sh", "setup.sh", "setup-wizard.sh", "history_bundle.py", "migrate_history.py"}
 PLUGIN_NAME_RE = re.compile(r"^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 SKILL_NAME_RE = re.compile(r"^(?!.*--)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 

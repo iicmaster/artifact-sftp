@@ -108,6 +108,10 @@ must be updated (for example `git pull`) rather than re-read.
   Use only when explicitly requested to read/summarize an existing artifact; never as a post-publish check.
 - `artifact_sftp_list` — list local artifact archives and discovered workspace HTML drafts in a project
   (Local-First) for auditing and grooming.
+- `artifact_sftp_migrate` — compact legacy duplicate `<slug>--<version>--<timestamp>.html` snapshots
+  into a SHA-256-verified `history.bundle` (and `_history/<namespace>/<visibility>/<slug>.bundle`
+  remotely unless `include_remote: false`). Always preview with `dry_run: true` first; real migration
+  requires `confirm: true` (and `confirm_public: true` for public artifacts migrated remotely).
 
 The agent surface intentionally has no force, sensitive-content override, or direct remote list
 operation. If asked for one, explain that the current MCP policy does not permit it;

@@ -234,6 +234,7 @@ printf '403'
         self.assertIn("artifact_sftp_unpublish", names)
         self.assertIn("artifact_sftp_read", names)
         self.assertIn("artifact_sftp_list", names)
+        self.assertIn("artifact_sftp_migrate", names)
         self.assertIn("artifact_sftp_status", names)
         self.assertIn("artifact_sftp_setup", names)
         for name in names:

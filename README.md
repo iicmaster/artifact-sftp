@@ -203,6 +203,11 @@ The agent tool surface is deliberately small:
   HTML is marked untrusted and is not a rendering verdict.
 - `artifact_sftp_list` lists local artifact archives and discovered workspace HTML drafts in a project
   (Local-First) for auditing and grooming.
+- `artifact_sftp_migrate` compacts legacy `<slug>--<version>--<timestamp>.html` snapshot files into
+  a SHA-256-verified `history.bundle` (and uploads `_history/<namespace>/<visibility>/<slug>.bundle`
+  before removing duplicate legacy snapshots while keeping `index.html`). Supports `dry_run=true`,
+  `include_remote=false` (local-only), requires `confirm=true`, and requires `confirm_public=true`
+  when migrating public artifacts remotely.
 
 ## Agent workflow
 
