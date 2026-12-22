@@ -401,6 +401,19 @@ class HelperContractTests(unittest.TestCase):
         # Re-releasing missing lock is idempotent
         self.run_op(["release_lock", lockdir, "nonce-A"])
 
+        # Expired lock (>300s) is safely reclaimed via .reclaim serialization
+        import time as _time
+        old_epoch = int(_time.time()) - 600
+        dirs.add(lockdir)
+        files[lockdir + "/nonce"] = f"{old_epoch}:dead-proc\n".encode("utf-8")
+        self.run_op(["acquire_lock", lockdir, f"{int(_time.time())}:new-owner"])
+        self.assertTrue(files[lockdir + "/nonce"].decode("utf-8").endswith(":new-owner\n"))
+        self.assertNotIn(lockdir + ".reclaim", dirs)
+
+        # Fresh lock (<300s) is NOT reclaimed (exit 5)
+        self.assert_exit(["acquire_lock", lockdir, f"{int(_time.time())}:impostor"], 5)
+        self.assertTrue(files[lockdir + "/nonce"].decode("utf-8").endswith(":new-owner\n"))
+
     def test_get_rejects_oversized_remote_bundle_before_transfer(self):
         self.sftp.stat_map = {
             "/_history/tool/private/huge.bundle": types.SimpleNamespace(st_size=self.helper.MAX_BUNDLE_BYTES + 1)

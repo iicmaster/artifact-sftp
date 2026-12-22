@@ -339,6 +339,130 @@ class _SftpSource:
             return "error", None, f"SFTP ls exit {ls_res.returncode} checking {parent}"
         return "absent", None, ""
 
+    def acquire_lock(self, ns: str, vis: str, slug: str) -> tuple[bool, str, str]:
+        import secrets
+        import time as _time
+        lock_dir = f"{self.remote_dir}/_history/{ns}/{vis}/{slug}.lock"
+        now = int(_time.time())
+        nonce = f"{now}:{os.getpid()}.{secrets.token_hex(6)}"
+        stale_secs = 300
+        if self.use_py:
+            parent = os.path.dirname(lock_dir)
+            # Ensure parent dirs exist cleanly
+            cur = ""
+            for seg in parent.strip("/").split("/"):
+                cur = f"{cur}/{seg}" if parent.startswith("/") else (f"{cur}/{seg}" if cur else seg)
+                try:
+                    self.sftp.stat(cur)
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        self.sftp.mkdir(cur)
+            try:
+                self.sftp.mkdir(lock_dir)
+            except Exception as exc:
+                try:
+                    st_lock = self.sftp.stat(lock_dir)
+                except Exception:
+                    return False, "", f"SFTP lock mkdir failed for {lock_dir}: {exc}"
+                held_nonce = None
+                try:
+                    buf = io.BytesIO()
+                    self.sftp.getfo(f"{lock_dir}/nonce", buf)
+                    held_nonce = buf.getvalue().decode("utf-8", errors="replace").strip()
+                except Exception:
+                    held_nonce = None
+                head = held_nonce.split(":", 1)[0] if held_nonce else ""
+                mtime = getattr(st_lock, "st_mtime", None)
+                age = (now - int(head)) if head.isdigit() else ((now - float(mtime)) if isinstance(mtime, (int, float)) and mtime > 0 else None)
+                if age is None or age <= stale_secs:
+                    return False, "", f"concurrent SFTP lock held on {lock_dir}"
+                reclaim_dir = f"{lock_dir}.reclaim"
+                try:
+                    self.sftp.mkdir(reclaim_dir)
+                except Exception:
+                    return False, "", f"concurrent SFTP lock reclaim in progress on {lock_dir}"
+                try:
+                    recheck_nonce = None
+                    try:
+                        rbuf = io.BytesIO()
+                        self.sftp.getfo(f"{lock_dir}/nonce", rbuf)
+                        recheck_nonce = rbuf.getvalue().decode("utf-8", errors="replace").strip()
+                    except Exception:
+                        recheck_nonce = None
+                    if recheck_nonce != held_nonce:
+                        return False, "", f"concurrent SFTP lock refreshed on {lock_dir}"
+                    with contextlib.suppress(Exception):
+                        self.sftp.remove(f"{lock_dir}/nonce")
+                    with contextlib.suppress(Exception):
+                        self.sftp.rmdir(lock_dir)
+                    try:
+                        self.sftp.mkdir(lock_dir)
+                    except Exception:
+                        return False, "", f"concurrent SFTP lock held on {lock_dir}"
+                finally:
+                    with contextlib.suppress(Exception):
+                        self.sftp.rmdir(reclaim_dir)
+            try:
+                self.sftp.putfo(io.BytesIO((nonce + "\n").encode("utf-8")), f"{lock_dir}/nonce")
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    self.sftp.remove(f"{lock_dir}/nonce")
+                with contextlib.suppress(Exception):
+                    self.sftp.rmdir(lock_dir)
+                return False, "", f"could not write SFTP lock nonce for {lock_dir}: {exc}"
+            return True, nonce, ""
+
+        parent = os.path.dirname(lock_dir)
+        batch = (
+            f'-mkdir {self.remote_dir}/_history\n'
+            f'-mkdir {self.remote_dir}/_history/{ns}\n'
+            f'-mkdir {parent}\n'
+            f'mkdir "{lock_dir}"\n'
+        )
+        res = self._ssh_batch(batch, timeout=30)
+        if res.returncode != 0:
+            return False, "", res.stderr.strip() or f"concurrent SFTP lock held on {lock_dir}"
+        fd, nonce_file = tempfile.mkstemp(prefix=".s2r-nonce-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(nonce + "\n")
+            if self._ssh_batch(f'put "{nonce_file}" "{lock_dir}/nonce"\n', timeout=30).returncode != 0:
+                self._ssh_batch(f'-rmdir "{lock_dir}"\n', timeout=30)
+                return False, "", f"could not write SFTP lock nonce for {lock_dir}"
+        finally:
+            Path(nonce_file).unlink(missing_ok=True)
+        return True, nonce, ""
+
+    def release_lock(self, ns: str, vis: str, slug: str, nonce: str) -> None:
+        if not nonce:
+            return
+        lock_dir = f"{self.remote_dir}/_history/{ns}/{vis}/{slug}.lock"
+        if self.use_py:
+            try:
+                self.sftp.stat(lock_dir)
+            except Exception:
+                return
+            try:
+                buf = io.BytesIO()
+                self.sftp.getfo(f"{lock_dir}/nonce", buf)
+                held = buf.getvalue().decode("utf-8", errors="replace").strip()
+            except Exception:
+                return
+            if held != nonce:
+                return
+            with contextlib.suppress(Exception):
+                self.sftp.remove(f"{lock_dir}/nonce")
+            with contextlib.suppress(Exception):
+                self.sftp.rmdir(lock_dir)
+            return
+        with tempfile.TemporaryDirectory(prefix=".s2r-rel-") as td:
+            nf = Path(td) / "nonce"
+            if self._ssh_batch(f'get "{lock_dir}/nonce" "{nf}"\n', timeout=30).returncode != 0 or not nf.is_file():
+                return
+            if nf.read_text(encoding="utf-8", errors="replace").strip() != nonce:
+                return
+            self._ssh_batch(f'-rm "{lock_dir}/nonce"\n-rmdir "{lock_dir}"\n', timeout=30)
+
     def delete_artifact_and_history(self, ns: str, vis: str, slug: str) -> None:
         rdir = f"{self.remote_dir}/{ns}/{vis}/{slug}"
         hkey = f"{self.remote_dir}/_history/{ns}/{vis}/{slug}.bundle"
@@ -427,6 +551,52 @@ def _atomic_mirror(
             Path(tmp_name).unlink(missing_ok=True)
             raise
     return local_dir
+
+
+def _probe_private_url(url: str) -> tuple[bool, str, str]:
+    import re
+    fd, hdr_path = tempfile.mkstemp(prefix=".s2r-hdr-")
+    os.close(fd)
+    try:
+        res = subprocess.run(
+            ["curl", "-q", "-sS", "-o", os.devnull, "-D", hdr_path, "-w", "%{http_code}", "--max-time", "20", url],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=25,
+            check=False,
+        )
+        status = res.stdout.strip()
+        headers_txt = Path(hdr_path).read_text(encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, "target_preflight_inconclusive", f"curl probe failed for {url}: {exc}"
+    finally:
+        Path(hdr_path).unlink(missing_ok=True)
+    if status in ("401", "403"):
+        return True, "", ""
+    if status in ("301", "302", "303", "307", "308"):
+        if re.search(r"^location:.*(cloudflareaccess\.com|/cdn-cgi/access/)", headers_txt, flags=re.IGNORECASE | re.MULTILINE):
+            return True, "", ""
+    if status == "200":
+        return False, "target_exposed", f"CRITICAL_SECURITY_FAILURE: target private URL returned HTTP 200 anonymously: {url}"
+    return False, "target_preflight_inconclusive", f"could not prove target private URL is protected (HTTP {status or 'none'}, curl exit {res.returncode}): {url}"
+
+
+def _probe_private_target_preflight(target_base_url: str, dst_ns: str, vis: str, slug: str) -> tuple[bool, str, str]:
+    if vis != "private":
+        return True, "", ""
+    if not target_base_url:
+        return False, "target_preflight_inconclusive", "target PUBLIC_BASE_URL missing for private R2 preflight"
+    cb = os.getpid()
+    for url in (
+        f"{target_base_url.rstrip('/')}/{dst_ns}/{vis}/{slug}/?cb={cb}",
+        f"{target_base_url.rstrip('/')}/_history/{dst_ns}/{vis}/{slug}.bundle?cb={cb}",
+    ):
+        ok, code, err = _probe_private_url(url)
+        if not ok:
+            return False, code, err
+    return True, "", ""
 
 
 def _build_bundle_with_helper(
@@ -545,9 +715,31 @@ def _migrate_slug(
             "error": "source SFTP slug has no index.html",
         }
 
-    with tempfile.TemporaryDirectory(prefix="sftp2r2-slug-") as tmp_str:
+    if vis == "private":
+        ok_pre, pre_code, pre_err = _probe_private_target_preflight(target_base_url, dst_ns, vis, slug)
+        if not ok_pre:
+            return {
+                "source": f"{src_ns}/{vis}/{slug}",
+                "target": f"{dst_ns}/{vis}/{slug}",
+                "status": "failed",
+                "error_code": pre_code,
+                "error": pre_err,
+            }
+
+    ok_lk, lock_nonce, lk_err = source.acquire_lock(src_ns, vis, slug)
+    if not ok_lk:
+        return {
+            "source": f"{src_ns}/{vis}/{slug}",
+            "target": f"{dst_ns}/{vis}/{slug}",
+            "status": "failed",
+            "error_code": "source_locked",
+            "error": lk_err,
+        }
+
+    try:
+      with tempfile.TemporaryDirectory(prefix="sftp2r2-slug-") as tmp_str:
         work = Path(tmp_str)
-        # 1. Download live index.html
+        # 1. Download live index.html (while holding the per-slug SFTP lock).
         index_local = work / "index.html"
         idx_st, idx_mtime, idx_err = source.get_file(
             f"{source.remote_dir}/{src_ns}/{vis}/{slug}/index.html",
@@ -741,7 +933,7 @@ def _migrate_slug(
             mirror_dir = _atomic_mirror(project_path, dst_ns, vis, slug, index_bytes, bundle_bytes)
             mirrored_to = str(mirror_dir)
 
-        # 8. Optional SFTP cleanup (ONLY after verified R2 upload)
+        # 8. Optional SFTP cleanup (ONLY after verified R2 upload, still holding source lock)
         source_deleted = False
         if delete_source:
             if not verify:
@@ -770,6 +962,8 @@ def _migrate_slug(
             "mirrored_to": mirrored_to,
             "source_deleted": source_deleted,
         }
+    finally:
+        source.release_lock(src_ns, vis, slug, lock_nonce)
 
 
 def main(argv: list[str] | None = None) -> int:

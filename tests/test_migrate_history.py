@@ -544,6 +544,36 @@ esac
             self.assertIn("put_bundle ", ops)
             self.assertIn("delete_key codex/private/after-local/after-local--1--20260801T000000Z.html", ops)
 
+            # Step 3: re-running with no legacy snapshots left reports nothing_to_migrate (not migrated)
+            project_empty = root / "project-empty"
+            empty_slug = project_empty / "docs/artifacts/codex/private/clean-only"
+            empty_slug.mkdir(parents=True)
+            (empty_slug / "index.html").write_text("<html>clean</html>", encoding="utf-8")
+            wrapper_empty = mock_bin / "pywrap-empty"
+            wrapper_empty.write_text(
+                f"""#!/usr/bin/env bash
+case "$1" in
+  */s3_helper.py)
+    case "$2" in
+      get_bundle) exit 1 ;;
+      versions) printf 'index.html\\n'; exit 0 ;;
+    esac
+    exit 0
+    ;;
+  *) exec "{sys.executable}" "$@" ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            wrapper_empty.chmod(0o755)
+            res_noop = _run_migrate(
+                "--project-path", str(project_empty),
+                home=home, path_override=f"{mock_bin}:{os.environ['PATH']}",
+                extra_env={"ARTIFACT_SFTP_PYTHON": str(wrapper_empty)},
+            )
+            self.assertEqual(res_noop.returncode, 0, res_noop.stdout + res_noop.stderr)
+            self.assertEqual(json.loads(res_noop.stdout)["status"], "nothing_to_migrate")
+
 
 if __name__ == "__main__":
     unittest.main()

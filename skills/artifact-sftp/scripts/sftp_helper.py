@@ -18,6 +18,8 @@ key mismatch, a server refusal, an unexpected exception — exits 4, so a failur
 never be mistaken for a missing slug. Note: start_client(timeout=15) bounds SSH
 negotiation only; the TCP connect itself is bounded by the caller's timeout.
 """
+from __future__ import annotations
+
 import contextlib
 import errno
 import os
@@ -31,6 +33,17 @@ MAX_BUNDLE_BYTES = 10 * 1024 * 1024  # 10 MiB safety ceiling for history bundles
 EXIT_USAGE = 2
 EXIT_FAILED = 4
 EXIT_CONFLICT = 5
+LOCK_STALE_SECS = 300
+
+
+def _lock_age_seconds(held_nonce: str | None, stat_mtime: float | None, now: float) -> float | None:
+    if held_nonce:
+        head = held_nonce.split(":", 1)[0]
+        if head.isdigit():
+            return now - float(int(head))
+    if isinstance(stat_mtime, (int, float)) and stat_mtime > 0:
+        return now - float(stat_mtime)
+    return None
 
 
 def require_mcp_call():
@@ -273,15 +286,65 @@ def main():
             parent = os.path.dirname(lockdir.rstrip("/"))
             if parent:
                 mkdirs(sftp, parent)
+            import io as _io
+            import time as _time
             try:
                 sftp.mkdir(lockdir)
             except (IOError, OSError) as e:
                 try:
-                    sftp.stat(lockdir)
+                    st_lock = sftp.stat(lockdir)
                 except Exception:
                     raise e
-                _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
-            import io as _io
+                now = _time.time()
+                held_nonce = None
+                try:
+                    nbuf = _io.BytesIO()
+                    sftp.getfo(lockdir + "/nonce", nbuf)
+                    held_nonce = nbuf.getvalue().decode("utf-8", errors="replace").strip()
+                except Exception:
+                    held_nonce = None
+                age = _lock_age_seconds(held_nonce, getattr(st_lock, "st_mtime", None), now)
+                if age is None or age <= LOCK_STALE_SECS:
+                    _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
+                # Serialize stale-lock reclaim via sibling .reclaim mkdir.
+                reclaim_dir = lockdir + ".reclaim"
+                try:
+                    sftp.mkdir(reclaim_dir)
+                except (IOError, OSError):
+                    try:
+                        rst = sftp.stat(reclaim_dir)
+                        rmtime = getattr(rst, "st_mtime", None)
+                        if isinstance(rmtime, (int, float)) and (now - rmtime) > LOCK_STALE_SECS:
+                            with contextlib.suppress(Exception):
+                                sftp.rmdir(reclaim_dir)
+                            sftp.mkdir(reclaim_dir)
+                        else:
+                            _fail(f"concurrent publish lock reclaim in progress: {lockdir}", EXIT_CONFLICT)
+                    except SystemExit:
+                        raise
+                    except Exception:
+                        _fail(f"concurrent publish lock reclaim in progress: {lockdir}", EXIT_CONFLICT)
+                try:
+                    recheck_nonce = None
+                    try:
+                        rbuf = _io.BytesIO()
+                        sftp.getfo(lockdir + "/nonce", rbuf)
+                        recheck_nonce = rbuf.getvalue().decode("utf-8", errors="replace").strip()
+                    except Exception:
+                        recheck_nonce = None
+                    if recheck_nonce != held_nonce:
+                        _fail(f"concurrent publish lock refreshed: {lockdir}", EXIT_CONFLICT)
+                    with contextlib.suppress(Exception):
+                        sftp.remove(lockdir + "/nonce")
+                    with contextlib.suppress(Exception):
+                        sftp.rmdir(lockdir)
+                    try:
+                        sftp.mkdir(lockdir)
+                    except (IOError, OSError):
+                        _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
+                finally:
+                    with contextlib.suppress(Exception):
+                        sftp.rmdir(reclaim_dir)
             try:
                 sftp.putfo(_io.BytesIO((nonce + "\n").encode("utf-8")), lockdir + "/nonce")
                 with contextlib.suppress(Exception):

@@ -205,16 +205,24 @@ release_history_lock() {
   if [ "${USE_PY:-0}" = 1 ]; then
     _timeout 30 "$PY" "$HELPER" release_lock "$HISTORY_LOCK_DIR" "$LOCK_NONCE" >/dev/null 2>&1 || true
   else
-    local rb
+    local rb nf held
+    nf=$(mktemp 2>/dev/null || true)
     rb=$(mktemp 2>/dev/null || true)
-    if [ -n "$rb" ]; then
-      {
-        printf -- '-rm "%s/nonce"\n' "$HISTORY_LOCK_DIR"
-        printf -- '-rmdir "%s"\n' "$HISTORY_LOCK_DIR"
-      } > "$rb"
-      _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$rb" "$DEST" >/dev/null 2>&1 || true
-      rm -f "$rb"
+    if [ -n "$nf" ] && [ -n "$rb" ]; then
+      printf 'get "%s/nonce" "%s"\n' "$HISTORY_LOCK_DIR" "$nf" > "$rb"
+      if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$rb" "$DEST" >/dev/null 2>&1 && [ -f "$nf" ]; then
+        held=$(tr -d '\r\n' < "$nf" 2>/dev/null || true)
+        if [ "$held" = "$LOCK_NONCE" ]; then
+          {
+            printf -- '-rm "%s/nonce"\n' "$HISTORY_LOCK_DIR"
+            printf -- '-rmdir "%s"\n' "$HISTORY_LOCK_DIR"
+          } > "$rb"
+          _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$rb" "$DEST" >/dev/null 2>&1 || true
+        fi
+      fi
     fi
+    [ -n "$nf" ] && rm -f "$nf"
+    [ -n "$rb" ] && rm -f "$rb"
   fi
 }
 cleanup() {
@@ -737,7 +745,9 @@ fi
 # atomic per-slug mkdir lock so concurrent publishers cannot overwrite each other.
 if [ "$STORAGE_DRIVER" != "s3" ]; then
   HISTORY_LOCK_DIR="$HISTORY_PARENT/${SLUG}.lock"
-  LOCK_NONCE="$$.$(date -u +%s).${RANDOM}"
+  LOCK_NOW=$(date -u +%s)
+  LOCK_NONCE="${LOCK_NOW}:$$.${RANDOM}"
+  LOCK_STALE_SECS=300
   lock_rc=0
   ERR_TMP=$(mktemp)
   if [ "$USE_PY" = 1 ]; then
@@ -760,8 +770,52 @@ if [ "$STORAGE_DRIVER" != "s3" ]; then
       printf 'mkdir "%s"\n' "$HISTORY_LOCK_DIR"
     } > "$BATCH"
     if ! run_sftp "$BATCH" 2>"$ERR_TMP"; then
-      lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$BATCH" "$ERR_TMP"; BATCH=''; ERR_TMP=''
-      die 5 "concurrent publish lock held or could not create $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}"
+      rm -f "$BATCH"; BATCH=''
+      # Check whether an existing lock's lease has expired (>300s) before failing closed.
+      reclaimed=0
+      STALE_NF=$(mktemp)
+      BATCH=$(mktemp)
+      printf 'get "%s/nonce" "%s"\n' "$HISTORY_LOCK_DIR" "$STALE_NF" > "$BATCH"
+      if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$BATCH" "$DEST" >/dev/null 2>&1 && [ -s "$STALE_NF" ]; then
+        stale_raw=$(tr -d '\r\n' < "$STALE_NF" 2>/dev/null || true)
+        stale_epoch=${stale_raw%%:*}
+        if [[ "$stale_epoch" =~ ^[0-9]+$ ]] && [ "$((LOCK_NOW - stale_epoch))" -gt "$LOCK_STALE_SECS" ]; then
+          RECLAIM_DIR="${HISTORY_LOCK_DIR}.reclaim"
+          BATCH2=$(mktemp)
+          printf 'mkdir "%s"\n' "$RECLAIM_DIR" > "$BATCH2"
+          if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$BATCH2" "$DEST" >/dev/null 2>&1; then
+            RECHECK_NF=$(mktemp)
+            BATCH3=$(mktemp)
+            printf 'get "%s/nonce" "%s"\n' "$HISTORY_LOCK_DIR" "$RECHECK_NF" > "$BATCH3"
+            if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$BATCH3" "$DEST" >/dev/null 2>&1 && [ -s "$RECHECK_NF" ]; then
+              recheck_raw=$(tr -d '\r\n' < "$RECHECK_NF" 2>/dev/null || true)
+              if [ "$recheck_raw" = "$stale_raw" ]; then
+                SWP_B=$(mktemp)
+                {
+                  printf -- '-rm "%s/nonce"\n' "$HISTORY_LOCK_DIR"
+                  printf -- '-rmdir "%s"\n' "$HISTORY_LOCK_DIR"
+                  printf 'mkdir "%s"\n' "$HISTORY_LOCK_DIR"
+                } > "$SWP_B"
+                if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$SWP_B" "$DEST" >/dev/null 2>&1; then
+                  reclaimed=1
+                fi
+                rm -f "$SWP_B"
+              fi
+            fi
+            rm -f "$RECHECK_NF" "$BATCH3"
+            REL_REC=$(mktemp)
+            printf -- '-rmdir "%s"\n' "$RECLAIM_DIR" > "$REL_REC"
+            _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$REL_REC" "$DEST" >/dev/null 2>&1 || true
+            rm -f "$REL_REC"
+          fi
+          rm -f "$BATCH2"
+        fi
+      fi
+      rm -f "$STALE_NF" "$BATCH"; BATCH=''
+      if [ "$reclaimed" -ne 1 ]; then
+        lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+        die 5 "concurrent publish lock held or could not create $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}"
+      fi
     fi
     rm -f "$BATCH" "$ERR_TMP"; BATCH=''; ERR_TMP=''
     HISTORY_LOCK_HELD=1
@@ -769,7 +823,16 @@ if [ "$STORAGE_DRIVER" != "s3" ]; then
     printf '%s\n' "$LOCK_NONCE" > "$NONCE_TMP"
     BATCH=$(mktemp)
     printf 'put "%s" "%s/nonce"\n' "$NONCE_TMP" "$HISTORY_LOCK_DIR" > "$BATCH"
-    run_sftp "$BATCH" >/dev/null 2>&1 || true
+    if ! run_sftp "$BATCH" >/dev/null 2>&1; then
+      rm -f "$BATCH" "$NONCE_TMP"; BATCH=''
+      # Best-effort remove only the directory we just created (no foreign nonce written).
+      RB_FAIL=$(mktemp)
+      printf -- '-rmdir "%s"\n' "$HISTORY_LOCK_DIR" > "$RB_FAIL"
+      _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$RB_FAIL" "$DEST" >/dev/null 2>&1 || true
+      rm -f "$RB_FAIL"
+      HISTORY_LOCK_HELD=0
+      die 5 "could not record SFTP publish lock nonce for $HISTORY_LOCK_DIR"
+    fi
     rm -f "$BATCH" "$NONCE_TMP"; BATCH=''
   fi
 fi
@@ -935,17 +998,21 @@ elif [ -e "$LOCAL_BUNDLE_PATH" ]; then
 fi
 
 if [ "$REMOTE_BUNDLE_EXISTS" -eq 1 ] && [ "$LOCAL_BUNDLE_VALID" -eq 1 ]; then
-  EMPTY_MF=$(mktemp)
-  printf '[]\n' > "$EMPTY_MF"
-  MERGED_SEED_TMP=$(mktemp)
-  rm -f "$MERGED_SEED_TMP"
-  ERR_TMP=$(mktemp)
-  if ! _timeout 90 "$PY" "$HISTORY_HELPER" import-series "$EMPTY_MF" "$MERGED_SEED_TMP" "$REMOTE_BUNDLE_TMP" "$LOCAL_BUNDLE_PATH" >/dev/null 2>"$ERR_TMP"; then
-    mreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$EMPTY_MF" "$ERR_TMP"; ERR_TMP=''
-    die 5 "local and remote history bundles conflict for $HISTORY_RKEY — refusing to drop history${mreason:+: $mreason}"
+  if cmp -s "$REMOTE_BUNDLE_TMP" "$LOCAL_BUNDLE_PATH"; then
+    SEED_BUNDLE_PATH="$REMOTE_BUNDLE_TMP"
+  else
+    EMPTY_MF=$(mktemp)
+    printf '[]\n' > "$EMPTY_MF"
+    MERGED_SEED_TMP=$(mktemp)
+    rm -f "$MERGED_SEED_TMP"
+    ERR_TMP=$(mktemp)
+    if ! _timeout 90 "$PY" "$HISTORY_HELPER" import-series "$EMPTY_MF" "$MERGED_SEED_TMP" "$REMOTE_BUNDLE_TMP" "$LOCAL_BUNDLE_PATH" >/dev/null 2>"$ERR_TMP"; then
+      mreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$EMPTY_MF" "$ERR_TMP"; ERR_TMP=''
+      die 5 "local and remote history bundles conflict for $HISTORY_RKEY — refusing to drop history${mreason:+: $mreason}"
+    fi
+    rm -f "$EMPTY_MF" "$ERR_TMP"; ERR_TMP=''
+    SEED_BUNDLE_PATH="$MERGED_SEED_TMP"
   fi
-  rm -f "$EMPTY_MF" "$ERR_TMP"; ERR_TMP=''
-  SEED_BUNDLE_PATH="$MERGED_SEED_TMP"
 elif [ "$REMOTE_BUNDLE_EXISTS" -eq 1 ]; then
   SEED_BUNDLE_PATH="$REMOTE_BUNDLE_TMP"
 elif [ "$LOCAL_BUNDLE_VALID" -eq 1 ]; then

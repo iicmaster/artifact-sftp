@@ -27,6 +27,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -515,7 +516,8 @@ class _RemoteTransport:
         if self.driver == "s3":
             return True, "", ""
         lock_dir = f"{os.path.dirname(self.history_key(ns, vis, slug))}/{slug}.lock"
-        nonce = f"{os.getpid()}.{secrets.token_hex(6)}"
+        now = int(time.time())
+        nonce = f"{now}:{os.getpid()}.{secrets.token_hex(6)}"
         if self.use_py:
             res = _run([_py_exec(), str(SFTP_HELPER), "acquire_lock", lock_dir, nonce], timeout=30)
             if res.returncode == 0:
@@ -530,12 +532,32 @@ class _RemoteTransport:
         )
         res = self._sftp_batch(batch, timeout=30)
         if res.returncode != 0:
-            return False, "", res.stderr.strip() or f"concurrent lock held on {lock_dir}"
+            reclaimed = False
+            with tempfile.TemporaryDirectory(prefix=".mig-stale-") as td:
+                stale_nf = Path(td) / "nonce"
+                if self._sftp_batch(f'get "{lock_dir}/nonce" "{stale_nf}"\n', timeout=30).returncode == 0 and stale_nf.is_file():
+                    stale_raw = stale_nf.read_text(encoding="utf-8", errors="replace").strip()
+                    head = stale_raw.split(":", 1)[0]
+                    if head.isdigit() and (now - int(head)) > 300:
+                        reclaim_dir = f"{lock_dir}.reclaim"
+                        if self._sftp_batch(f'mkdir "{reclaim_dir}"\n', timeout=30).returncode == 0:
+                            try:
+                                recheck_nf = Path(td) / "recheck"
+                                if self._sftp_batch(f'get "{lock_dir}/nonce" "{recheck_nf}"\n', timeout=30).returncode == 0 and recheck_nf.is_file():
+                                    if recheck_nf.read_text(encoding="utf-8", errors="replace").strip() == stale_raw:
+                                        swp = self._sftp_batch(f'-rm "{lock_dir}/nonce"\n-rmdir "{lock_dir}"\nmkdir "{lock_dir}"\n', timeout=30)
+                                        reclaimed = swp.returncode == 0
+                            finally:
+                                self._sftp_batch(f'-rmdir "{reclaim_dir}"\n', timeout=30)
+            if not reclaimed:
+                return False, "", res.stderr.strip() or f"concurrent lock held on {lock_dir}"
         fd, nonce_file = tempfile.mkstemp(prefix=".mig-nonce-")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(nonce + "\n")
-            self._sftp_batch(f'put "{nonce_file}" "{lock_dir}/nonce"\n', timeout=30)
+            if self._sftp_batch(f'put "{nonce_file}" "{lock_dir}/nonce"\n', timeout=30).returncode != 0:
+                self._sftp_batch(f'-rmdir "{lock_dir}"\n', timeout=30)
+                return False, "", f"could not write lock nonce for {lock_dir}"
         finally:
             Path(nonce_file).unlink(missing_ok=True)
         return True, nonce, ""
@@ -547,7 +569,14 @@ class _RemoteTransport:
         if self.use_py:
             _run([_py_exec(), str(SFTP_HELPER), "release_lock", lock_dir, nonce], timeout=30)
             return
-        self._sftp_batch(f'-rm "{lock_dir}/nonce"\n-rmdir "{lock_dir}"\n', timeout=30)
+        with tempfile.TemporaryDirectory(prefix=".mig-rel-") as td:
+            nf = Path(td) / "nonce"
+            if self._sftp_batch(f'get "{lock_dir}/nonce" "{nf}"\n', timeout=30).returncode != 0 or not nf.is_file():
+                return
+            held = nf.read_text(encoding="utf-8", errors="replace").strip()
+            if held != nonce:
+                return
+            self._sftp_batch(f'-rm "{lock_dir}/nonce"\n-rmdir "{lock_dir}"\n', timeout=30)
 
     def delete_snapshot(self, ns: str, vis: str, slug: str, filename: str) -> tuple[bool, str]:
         match = SNAPSHOT_RE.fullmatch(filename)
@@ -899,7 +928,10 @@ def main() -> None:
 
         overall_status = (
             "dry_run" if args.dry_run and failed_count == 0
-            else ("partial_failure" if failed_count and migrated_count else ("failed" if failed_count else "migrated"))
+            else (
+                "partial_failure" if failed_count and migrated_count
+                else ("failed" if failed_count else ("nothing_to_migrate" if migrated_count == 0 else "migrated"))
+            )
         )
         exit_code = EXIT_OK if failed_count == 0 else EXIT_FAILED
         _emit({

@@ -1,6 +1,6 @@
 ---
 name: artifact-sftp-setup
-description: Check and bootstrap Artifact SFTP / Cloudflare R2 (S3) configuration readiness through MCP, and guide owner-side SFTP-to-R2 migration (never soliciting or relaying secrets in chat). ใช้เมื่อต้องตรวจสอบความพร้อม ตั้งค่า R2 เตรียมไฟล์คอนฟิก หรือขอคำแนะนำย้ายจาก SFTP ไป R2 สำหรับ artifact-sftp
+description: Check Artifact SFTP / Cloudflare R2 (S3) configuration readiness through MCP, report the owner-only provisioning boundary, and guide owner-side SFTP-to-R2 migration (never writing config files or soliciting/relaying secrets in chat). ใช้เมื่อต้องตรวจสอบความพร้อม ดูแนวทางตั้งค่า R2 ฝั่งเจ้าของเครื่อง หรือขอคำแนะนำย้ายจาก SFTP ไป R2 สำหรับ artifact-sftp
 ---
 
 # Artifact SFTP provisioning boundary — MCP-only

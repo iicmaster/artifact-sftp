@@ -423,16 +423,31 @@ def op_extract(bundle_arg: str, target_arg: str, out_html_arg: str) -> None:
         print(f"size: {len(data)}")
 
 
+def _hash_and_check_file(path: Path, max_bytes: int, label: str) -> str:
+    h = hashlib.sha256()
+    total = 0
+    with open(path, "rb") as handle:
+        while chunk := handle.read(65536):
+            total += len(chunk)
+            if total > max_bytes:
+                _fail(f"{label} exceeds {max_bytes} byte safety ceiling")
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _extract_version_entries(
     git_bin: str,
     repo_dir: Path,
     env: dict[str, str],
-) -> list[tuple[int, str, bytes]]:
+    out_dir: Path,
+    prefix: str,
+) -> list[tuple[int, str, Path, str]]:
+    """Stream each commit's index.html to disk under out_dir so large histories stay bounded in RAM."""
     log_res = _run_git(git_bin, ["log", "--reverse", "--format=%H\t%aI\t%s", BRANCH_REF], cwd=repo_dir, env=env)
     if log_res.returncode != 0:
         _fail(f"git log failed: {log_res.stderr.decode('utf-8', errors='replace').strip()}")
-    entries: list[tuple[int, str, bytes]] = []
-    for line in log_res.stdout.decode("utf-8", errors="replace").splitlines():
+    entries: list[tuple[int, str, Path, str]] = []
+    for idx, line in enumerate(log_res.stdout.decode("utf-8", errors="replace").splitlines()):
         if not line:
             continue
         parts = line.split("\t", 2)
@@ -444,19 +459,21 @@ def _extract_version_entries(
             _fail(f"bundle contains commit without valid vN version prefix: {subject!r}")
         subject_parts = subject.strip().split(None, 1)
         ts = subject_parts[1] if len(subject_parts) > 1 else author_iso.strip()
-        data = _read_blob_from_commit(git_bin, repo_dir, commit_sha, env)
-        entries.append((ver, ts, data))
+        blob_path = out_dir / f"{prefix}-{idx}-v{ver}.html"
+        digest = _stream_blob_from_commit(git_bin, repo_dir, commit_sha, env, blob_path)
+        entries.append((ver, ts, blob_path, digest))
     if not entries:
         _fail("bundle contains no commits")
     return entries
 
 
-def _read_blob_from_commit(
+def _stream_blob_from_commit(
     git_bin: str,
     repo_dir: Path,
     commit_sha: str,
     env: dict[str, str],
-) -> bytes:
+    dest_path: Path,
+) -> str:
     tree_res = _run_git(git_bin, ["ls-tree", commit_sha, "--", "index.html"], cwd=repo_dir, env=env)
     if tree_res.returncode != 0:
         _fail(f"could not inspect index.html in {commit_sha}")
@@ -476,13 +493,49 @@ def _read_blob_from_commit(
     if int(raw_size) > MAX_HTML_BYTES:
         _fail(f"extracted index.html exceeds {MAX_HTML_BYTES} byte safety ceiling ({raw_size} bytes)")
 
-    show_res = _run_git(git_bin, ["show", f"{commit_sha}:index.html"], cwd=repo_dir, env=env)
-    if show_res.returncode != 0:
-        _fail(f"could not extract index.html from {commit_sha}: {show_res.stderr.decode('utf-8', errors='replace').strip()}")
-    data = show_res.stdout
-    if len(data) > MAX_HTML_BYTES:
-        _fail(f"extracted index.html exceeds {MAX_HTML_BYTES} byte safety ceiling ({len(data)} bytes)")
-    return data
+    cmd = [
+        git_bin,
+        "-c", "core.hooksPath=" + os.devnull,
+        "-c", "core.fsmonitor=false",
+        "-c", "core.symlinks=false",
+        "-c", "gc.auto=0",
+        "show", f"{commit_sha}:index.html",
+    ]
+    h = hashlib.sha256()
+    total = 0
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(repo_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        _fail(f"failed to execute git: {exc}")
+        raise AssertionError("unreachable")
+    try:
+        assert proc.stdout is not None
+        with open(dest_path, "wb") as out_handle:
+            while chunk := proc.stdout.read(65536):
+                total += len(chunk)
+                if total > MAX_HTML_BYTES:
+                    proc.kill()
+                    _fail(f"extracted index.html exceeds {MAX_HTML_BYTES} byte safety ceiling ({total} bytes)")
+                h.update(chunk)
+                out_handle.write(chunk)
+        os.chmod(dest_path, 0o600)
+        stderr_data = proc.stderr.read() if proc.stderr is not None else b""
+        rc = proc.wait(timeout=GIT_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        _fail(f"git command timed out after {GIT_TIMEOUT_SECONDS}s")
+        raise AssertionError("unreachable")
+    if rc != 0:
+        _fail(f"could not extract index.html from {commit_sha}: {stderr_data.decode('utf-8', errors='replace').strip()}")
+    return h.hexdigest()
 
 
 def op_import_series(
@@ -520,7 +573,7 @@ def op_import_series(
             seen_seed_paths.add(resolved_seed)
             existing_bundles.append(validated)
 
-    merged: dict[int, tuple[int, str, bytes, str]] = {}
+    merged: dict[int, tuple[int, str, Path, str]] = {}
     for entry in raw_manifest:
         if not isinstance(entry, dict):
             _fail("manifest entry must be an object", EXIT_USAGE)
@@ -536,24 +589,22 @@ def op_import_series(
         ts_clean = ts_raw.strip()
         _iso_git_date(ts_clean)
         html_path = _validate_regular_input(path_raw, f"snapshot v{ver_raw}", MAX_HTML_BYTES)
-        with open(html_path, "rb") as handle:
-            html_bytes = handle.read(MAX_HTML_BYTES + 1)
-        if len(html_bytes) > MAX_HTML_BYTES:
-            _fail(f"snapshot v{ver_raw} exceeds {MAX_HTML_BYTES} byte safety ceiling")
-        digest = hashlib.sha256(html_bytes).hexdigest()
+        digest = _hash_and_check_file(html_path, MAX_HTML_BYTES, f"snapshot v{ver_raw}")
         existing_entry = merged.get(ver_raw)
         if existing_entry is not None:
             if existing_entry[3] != digest:
                 _fail(f"conflicting duplicate version v{ver_raw} in manifest")
             if ts_clean < existing_entry[1]:
-                merged[ver_raw] = (ver_raw, ts_clean, html_bytes, digest)
+                merged[ver_raw] = (ver_raw, ts_clean, html_path, digest)
         else:
-            merged[ver_raw] = (ver_raw, ts_clean, html_bytes, digest)
+            merged[ver_raw] = (ver_raw, ts_clean, html_path, digest)
 
     with tempfile.TemporaryDirectory(prefix="artifact-bundle-import-") as tmp:
         tmp_root = Path(tmp)
         home_dir = tmp_root / "home"
         home_dir.mkdir()
+        blobs_dir = tmp_root / "blobs"
+        blobs_dir.mkdir()
         base_env = _git_env(home_dir)
 
         for idx, existing_bundle in enumerate(existing_bundles):
@@ -561,8 +612,9 @@ def op_import_series(
             ex_dir.mkdir()
             _init_repo(git_bin, ex_dir, base_env)
             _verify_and_fetch_bundle(git_bin, ex_dir, existing_bundle, base_env)
-            for ver, ts, data in _extract_version_entries(git_bin, ex_dir, base_env):
-                digest = hashlib.sha256(data).hexdigest()
+            for ver, ts, blob_path, digest in _extract_version_entries(
+                git_bin, ex_dir, base_env, blobs_dir, f"seed{idx}"
+            ):
                 existing_entry = merged.get(ver)
                 if existing_entry is not None:
                     if existing_entry[3] != digest:
@@ -570,9 +622,9 @@ def op_import_series(
                             f"conflicting history for v{ver}: existing bundle differs from incoming snapshot/bundle"
                         )
                     # Keep the immutable bundle timestamp when bytes are identical.
-                    merged[ver] = (ver, ts, data, digest)
+                    merged[ver] = (ver, ts, blob_path, digest)
                 else:
-                    merged[ver] = (ver, ts, data, digest)
+                    merged[ver] = (ver, ts, blob_path, digest)
 
         if not merged:
             _fail("no versions available to import into bundle", EXIT_USAGE)
@@ -583,13 +635,13 @@ def op_import_series(
         repo_dir = tmp_root / "build-repo"
         repo_dir.mkdir()
         _init_repo(git_bin, repo_dir, base_env)
-        for ver, ts, data, digest in ordered:
+        for ver, ts, src_path, digest in ordered:
             commit_date = _iso_git_date(ts)
             env = _git_env(home_dir, commit_date=commit_date)
             target = repo_dir / "index.html"
             if target.is_symlink():
                 target.unlink()
-            target.write_bytes(data)
+            shutil.copyfile(src_path, target)
             add_res = _run_git(git_bin, ["add", "--", "index.html"], cwd=repo_dir, env=env)
             if add_res.returncode != 0:
                 _fail(f"git add failed for v{ver}: {add_res.stderr.decode('utf-8', errors='replace').strip()}")
@@ -607,16 +659,17 @@ def op_import_series(
         if bundle_size > MAX_BUNDLE_BYTES:
             _fail(f"bundle exceeds {MAX_BUNDLE_BYTES} byte safety ceiling ({bundle_size} bytes)")
 
-        # Mandatory SHA-256 round-trip verification in a fresh repo before install.
+        # Mandatory SHA-256 round-trip verification in a fresh repo (streaming blob-by-blob).
         verify_dir = tmp_root / "verify-repo"
         verify_dir.mkdir()
+        verify_blobs = tmp_root / "verify-blobs"
+        verify_blobs.mkdir()
         _init_repo(git_bin, verify_dir, base_env)
         _verify_and_fetch_bundle(git_bin, verify_dir, tmp_bundle, base_env)
-        actual_entries = _extract_version_entries(git_bin, verify_dir, base_env)
+        actual_entries = _extract_version_entries(git_bin, verify_dir, base_env, verify_blobs, "verify")
         if len(actual_entries) != len(ordered):
             _fail(f"bundle round-trip commit count mismatch: expected {len(ordered)}, got {len(actual_entries)}")
-        for ver, _ts, data in actual_entries:
-            got_hash = hashlib.sha256(data).hexdigest()
+        for ver, _ts, _vpath, got_hash in actual_entries:
             if expected_hashes.get(ver) != got_hash:
                 _fail(f"bundle round-trip sha256 mismatch for v{ver}")
 

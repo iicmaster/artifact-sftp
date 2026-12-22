@@ -40,14 +40,28 @@ for a in "$@"; do [ "$prev" = "-b" ] && batch=$a; prev=$a; done
 { echo "mock-sftp $*"; [ -n "$batch" ] && cat "$batch"; } >> "${MOCK_LOG:?}"
 [ -n "${MOCK_SFTP_EXIT:-}" ] && exit "$MOCK_SFTP_EXIT"
 if [ -n "$batch" ]; then
-  # capture the last uploaded body (publish.sh stamps into a temp deleted on exit)
-  src=$(sed -n 's/^put "\([^"]*\)".*/\1/p' "$batch" | tail -1)
-  [ -n "$src" ] && cp "$src" "${MOCK_LAST_PUT:?}"
-  # download batch ("get <remote> <local>"): serve MOCK_REMOTE_BUNDLE or MOCK_REMOTE_INDEX
+  # capture the last uploaded HTML body (ignore lock nonce uploads so public verify sees index.html)
+  src=$(sed -n 's/^put "\([^"]*\)" "\([^"]*\)".*/\1|\2/p' "$batch" | tail -1)
+  if [ -n "$src" ]; then
+    p_src=${src%%|*}; p_dst=${src#*|}
+    case "$p_dst" in
+      *.lock/nonce) [ -n "${MOCK_NONCE_STORE:-}" ] && cp "$p_src" "$MOCK_NONCE_STORE" ;;
+      *) [ -n "$p_src" ] && cp "$p_src" "${MOCK_LAST_PUT:?}" ;;
+    esac
+  fi
+  # download batch ("get <remote> <local>"): serve MOCK_REMOTE_BUNDLE, nonce, or MOCK_REMOTE_INDEX
   rsrc=$(sed -n 's/^get "\([^"]*\)" "[^"]*".*/\1/p' "$batch" | tail -1)
   dst=$(sed -n 's/^get "[^"]*" "\([^"]*\)".*/\1/p' "$batch" | tail -1)
   if [ -n "$dst" ]; then
     case "$rsrc" in
+      *.lock/nonce)
+        if [ -n "${MOCK_NONCE_FILE:-}" ] && [ -f "$MOCK_NONCE_FILE" ]; then
+          cp "$MOCK_NONCE_FILE" "$dst"; exit 0
+        elif [ -n "${MOCK_NONCE_STORE:-}" ] && [ -f "$MOCK_NONCE_STORE" ]; then
+          cp "$MOCK_NONCE_STORE" "$dst"; exit 0
+        fi
+        exit 1
+        ;;
       *.bundle)
         if [ -n "${MOCK_REMOTE_BUNDLE:-}" ] && [ -f "$MOCK_REMOTE_BUNDLE" ]; then
           cp "$MOCK_REMOTE_BUNDLE" "$dst"
@@ -1268,6 +1282,32 @@ MOCK_HISTORY_HTTP_CODE=404 expect 8 "legacy private /_history 404 refuses" -- ba
 rm -f "$MOCK_LOG"
 MOCK_LOCK_EXIT=1 expect 5 "SFTP lock contention aborts before upload" -- bash "$PUB" --slug locked-slug "$good"
 ! grep -q '^put ' "$MOCK_LOG" && echo "PASS SFTP lock contention blocks before upload" || { echo "FAIL: lock contention uploaded"; fails=$((fails+1)); }
+
+# 4e2. OpenSSH stale lock (>300s) is safely reclaimed and released only when nonce matches
+stale_nonce="$WORK/stale-nonce.txt"
+printf '%s:999.old\n' "$(( $(date -u +%s) - 600 ))" > "$stale_nonce"
+live_nonce_store="$WORK/live-nonce.txt"
+rm -f "$live_nonce_store" "$MOCK_LOG"
+stale_rc=0
+MOCK_LOCK_EXIT=1 MOCK_NONCE_FILE="$stale_nonce" MOCK_NONCE_STORE="$live_nonce_store" \
+  bash "$PUB" --slug stale-slug "$good" >/dev/null 2>"$WORK/stale.err" || stale_rc=$?
+# Note: in mock, mkdir "*.lock" always exits 1; verify reclaim attempted .reclaim + recheck
+if grep -q '\.lock\.reclaim' "$MOCK_LOG"; then
+  echo "PASS OpenSSH stale lock (>300s) triggers serialized .reclaim recovery"
+else
+  echo "FAIL: OpenSSH stale lock did not trigger .reclaim"; cat "$MOCK_LOG"; sed 's/^/  | /' "$WORK/stale.err"; fails=$((fails+1))
+fi
+
+# 4e3. OpenSSH release_history_lock leaves lock intact when stored nonce differs
+other_nonce="$WORK/other-nonce.txt"
+printf '%s:other-owner\n' "$(date -u +%s)" > "$other_nonce"
+rm -f "$MOCK_LOG"
+MOCK_NONCE_FILE="$other_nonce" bash "$PUB" --slug nonce-keep "$good" >/dev/null 2>"$WORK/nkeep.err" || true
+if ! grep -q '^-rmdir ".*nonce-keep\.lock"' "$MOCK_LOG"; then
+  echo "PASS OpenSSH release_history_lock refuses to remove lock owned by another nonce"
+else
+  echo "FAIL: OpenSSH release_history_lock removed foreign lock"; grep 'nonce-keep\.lock' "$MOCK_LOG"; fails=$((fails+1))
+fi
 
 # 4f. Normal publish merges disjoint local-only (v1) + remote (v2) bundles into v3 (3 commits)
 merge_slug="pub-merge"
