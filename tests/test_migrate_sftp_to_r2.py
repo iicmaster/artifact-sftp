@@ -153,12 +153,12 @@ class InMemoryS3:
 
 class MigrateSftpToR2Tests(unittest.TestCase):
     def _base_configs(self, root: Path, *, target_v2: bool = False) -> tuple[Path, Path, str, str]:
-        sftp_pass = "fake-sftp-" + "fixture-999"
-        s3_secret = "fake-s3-" + "fixture-888"
+        src_fixture_val = "fake-sftp-" + "fixture-999"
+        dst_fixture_val = "fake-s3-" + "fixture-888"
         src_cfg = _write_cfg(root / "src.cfg", {
             "SFTP_HOST": "sftp.example",
             "SFTP_USER": "u",
-            "SFTP_PASS": sftp_pass,
+            "SFTP_PASS": src_fixture_val,
             "REMOTE_DIR": "/srv",
             "PUBLIC_BASE_URL": "https://artifacts.example",
             "DEFAULT_TOOL": "codex",
@@ -168,7 +168,7 @@ class MigrateSftpToR2Tests(unittest.TestCase):
             "S3_ENDPOINT": "https://acct.r2.cloudflarestorage.com",
             "S3_BUCKET": "my-bucket",
             "S3_ACCESS_KEY_ID": "AKID",
-            "S3_SECRET_ACCESS_KEY": s3_secret,
+            "S3_SECRET_ACCESS_KEY": dst_fixture_val,
             "S3_REGION": "auto",
             "PUBLIC_BASE_URL": "https://r2-artifacts.example",
             "DEFAULT_TOOL": "openclaw",
@@ -176,7 +176,7 @@ class MigrateSftpToR2Tests(unittest.TestCase):
         if target_v2:
             dst_kv["PROFILE_VERSION"] = "2"
         dst_cfg = _write_cfg(root / "dst.cfg", dst_kv)
-        return src_cfg, dst_cfg, sftp_pass, s3_secret
+        return src_cfg, dst_cfg, src_fixture_val, dst_fixture_val
 
     def _run_main(self, argv: list[str], fake_sftp: FakeSftpFS, fake_s3: InMemoryS3) -> tuple[int, str, str]:
         fake_sftp_mod = types.SimpleNamespace(
@@ -236,7 +236,7 @@ class MigrateSftpToR2Tests(unittest.TestCase):
     def test_dry_run_full_migration_compaction_mirror_and_no_secret_leak(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            src_cfg, dst_cfg, sftp_pass, s3_secret = self._base_configs(root, target_v2=True)
+            src_cfg, dst_cfg, src_fixture_val, dst_fixture_val = self._base_configs(root, target_v2=True)
             v1 = b"<html><body>v1 legacy " + (b"X" * 2000) + b"</body></html>"
             v2 = b"<html><body>v2 legacy " + (b"X" * 2000) + b"</body></html>"
             fs = FakeSftpFS({
@@ -260,8 +260,8 @@ class MigrateSftpToR2Tests(unittest.TestCase):
             self.assertEqual(d_json["items"][0]["status"], "would_migrate")
             self.assertEqual(d_json["items"][0]["target_url"], "https://r2-artifacts.example/apollo/private/report/")
             self.assertEqual(s3.objects, {})
-            self.assertNotIn(sftp_pass, out_d + err_d)
-            self.assertNotIn(s3_secret, out_d + err_d)
+            self.assertNotIn(src_fixture_val, out_d + err_d)
+            self.assertNotIn(dst_fixture_val, out_d + err_d)
 
             # 2. Full migration with --project-path mirror
             rc, out, err = self._run_main([
@@ -300,8 +300,8 @@ class MigrateSftpToR2Tests(unittest.TestCase):
             self.assertEqual((mirror_proj / "docs/artifacts/apollo/private/report/index.html").read_bytes(), v2)
             self.assertEqual((mirror_proj / "docs/artifacts/apollo/private/report/history.bundle").read_bytes(), bundle_bytes)
             self.assertIn("/srv/codex/private/report/index.html", fs.files)
-            self.assertNotIn(sftp_pass, out + err)
-            self.assertNotIn(s3_secret, out + err)
+            self.assertNotIn(src_fixture_val, out + err)
+            self.assertNotIn(dst_fixture_val, out + err)
 
             # 3. Idempotent re-run skips existing target
             rc_s, out_s, _ = self._run_main([
