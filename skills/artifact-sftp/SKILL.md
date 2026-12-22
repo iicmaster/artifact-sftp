@@ -1,6 +1,6 @@
 ---
 name: artifact-sftp
-description: Publish an HTML artifact through the Artifact SFTP MCP server. AI agents MUST use artifact_sftp MCP tools only and must never invoke bundled scripts, direct SFTP, or HTTP as a fallback. ใช้เมื่อต้องการเผยแพร่หรือแชร์ HTML artifact ผ่าน MCP เท่านั้น
+description: Publish an HTML artifact (latest-only index.html + synced Git history.bundle) or compact legacy duplicate snapshots via artifact_sftp_migrate through the Artifact SFTP MCP server only. Never invoke bundled scripts, direct SFTP, or HTTP as a fallback. ใช้เมื่อต้องการเผยแพร่ แชร์ หรือแปลงไฟล์ซ้ำ / migrate snapshot เก่าเป็น git bundle ผ่าน MCP เท่านั้น
 ---
 
 # Artifact SFTP — MCP-only agent workflow

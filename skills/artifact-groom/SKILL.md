@@ -1,6 +1,6 @@
 ---
 name: artifact-groom
-description: Audit, inspect, modernize, and groom HTML/Markdown artifacts across the project (Local-First). Evaluates quality against the DocCraft suite (thai-prose-craft, artifact-curator, visual-illustrator, doc-synchronizer), refactors sources, and publishes updated versions via artifact_sftp_publish. ใช้เมื่อต้องการตรวจสุขภาพ สังคายนา ปรับปรุงคุณภาพ และ publish artifact ทั้งหมดในโปรเจกต์
+description: Audit, inspect, modernize, and groom HTML/Markdown artifacts across the project (Local-First), publish via artifact_sftp_publish, and compact legacy duplicate --v--ts.html snapshots into Git history.bundle via artifact_sftp_migrate. ใช้เมื่อต้องการตรวจสุขภาพ สังคายนา ปรับปรุงคุณภาพ publish หรือ migrate artifact เก่า / บีบอัด snapshot ซ้ำเป็น git bundle
 ---
 
 # Artifact Grooming & Modernization Suite (Local-First)

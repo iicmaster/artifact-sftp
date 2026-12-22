@@ -141,6 +141,8 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(tools["artifact_sftp_setup"].annotations.open_world_hint)
         self.assertTrue(tools["artifact_sftp_migrate"].annotations.destructive_hint)
         self.assertTrue(tools["artifact_sftp_migrate"].annotations.open_world_hint)
+        self.assertIn("artifact_sftp_migrate", server.instructions)
+        self.assertIn("history.bundle", server.instructions)
 
     async def test_tool_names_satisfy_host_identifier_and_length_rules(self) -> None:
         # Antigravity validates exposed names as ``mcp_<serverName>_<tool>``
@@ -1007,6 +1009,8 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item["slug"], "report")
         self.assertEqual(item["latest_version"], 1)
         self.assertEqual(item["snapshot_count"], 1)
+        self.assertEqual(result["legacy_migration_candidates_count"], 1)
+        self.assertIn("artifact_sftp_migrate", result["next_action_hint"])
         self.assertFalse(item["history_bundle_present"])
         self.assertIsNone(item["history_bundle_path"])
         self.assertEqual(item["history_bundle_size"], 0)
@@ -1057,6 +1061,8 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item["history_bundle_version"], 3)
         self.assertEqual(item["latest_version"], 3)
         self.assertEqual(item["snapshot_count"], 0)
+        self.assertEqual(response.structured_content["result"]["legacy_migration_candidates_count"], 0)
+        self.assertIsNone(response.structured_content["result"]["next_action_hint"])
 
     async def test_list_inventory_filters_by_tool_and_visibility(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -1422,6 +1428,27 @@ class HistoryBundleServiceEdgeTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(resp_git.is_error)
             self.assertEqual(resp_git.structured_content["error"]["code"], "git_missing")
+
+    async def test_status_reports_capabilities(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp)
+            status_res = command_result(
+                0,
+                stdout="\n".join([
+                    "artifact-sftp setup status",
+                    "storage driver: sftp",
+                    "auth: password",
+                    "default tool: codex",
+                    "READY",
+                ]) + "\n",
+            )
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(status_res), start_cwd=project))
+            resp = await self.call(server, "artifact_sftp_status", {})
+            self.assertFalse(resp.is_error)
+            caps = resp.structured_content["result"]["capabilities"]
+            self.assertIn("git_bundle_history", caps)
+            self.assertIn("legacy_snapshot_migration", caps)
+            self.assertIn("s3_r2_driver", caps)
         self.assertIsNone(HISTORY_BUNDLE_PATH_RE.match("history-bundle: docs/artifacts/codex/private/report/history.bundle"))
 
 

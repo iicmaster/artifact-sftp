@@ -44,11 +44,14 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         instructions=(
             "This is the only Artifact SFTP execution surface for AI agents. Use artifact_sftp_status before a first "
             "publish; pass verify_connection=true when a no-write remote preflight is required. If the server is "
-            "not ready, stop rather than invoking a direct setup script. Private URLs "
-            "are viewer links, not read sources: call artifact_sftp_read on the local read-back reference instead. "
-            "Never put credentials, tokens, or private-key contents in tool arguments. Publishing is private "
-            "by default and always requires confirm=true; the calling skill may hold standing approval for "
-            "that private path, granted in advance by the repository owner. Public publishing additionally "
+            "not ready, stop rather than invoking a direct setup script. Publishes store latest-only index.html "
+            "and synced Git history.bundle (no duplicate snapshot files). When artifact_sftp_list reports "
+            "legacy_migration_candidates_count > 0, offer artifact_sftp_migrate (dry_run=true first, then "
+            "confirm=true; plus confirm_public=true for public remote migrations) to compact legacy snapshots. "
+            "Private URLs are viewer links, not read sources: call artifact_sftp_read on the local read-back "
+            "reference instead. Never put credentials, tokens, or private-key contents in tool arguments. Publishing "
+            "is private by default and always requires confirm=true; the calling skill may hold standing approval "
+            "for that private path, granted in advance by the repository owner. Public publishing additionally "
             "requires explicit approval in the turn plus confirm_public=true, and is never automatic."
         ),
     )

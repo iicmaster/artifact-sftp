@@ -339,6 +339,11 @@ class ArtifactSftpService:
             # owner-managed local config boundary, not remote reachability.
             "configuration_required": not local_ready,
             "remote_connection_required": verify_connection and not ready,
+            "capabilities": [
+                "git_bundle_history",
+                "legacy_snapshot_migration",
+                "s3_r2_driver",
+            ],
         }
         return ServiceResponse(
             ToolOutput(ok=True, operation="setup_status", exit_code=command.returncode, result=result)
@@ -910,12 +915,23 @@ class ArtifactSftpService:
             if local_drafts_truncated:
                 break
 
+        legacy_migration_candidates_count = sum(
+            1 for item in artifacts if int(item["snapshot_count"]) > 0
+        )
+        next_action_hint = (
+            f"{legacy_migration_candidates_count} artifact(s) still store duplicate legacy snapshots; "
+            "call artifact_sftp_migrate with dry_run=true to preview compacting them into history.bundle."
+            if legacy_migration_candidates_count > 0
+            else None
+        )
         result = {
             "project_path": str(project),
             "limit": clamped_limit,
             "artifacts_count": len(artifacts),
             "total_artifacts_count": total_artifacts_count,
             "artifacts_truncated": artifacts_truncated,
+            "legacy_migration_candidates_count": legacy_migration_candidates_count,
+            "next_action_hint": next_action_hint,
             "artifacts": artifacts,
             "local_drafts_count": len(local_drafts),
             "local_drafts_truncated": local_drafts_truncated,

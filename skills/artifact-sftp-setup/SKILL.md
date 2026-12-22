@@ -1,6 +1,6 @@
 ---
 name: artifact-sftp-setup
-description: Check and bootstrap Artifact SFTP configuration readiness through MCP. AI agents scaffold template configs (0700/0600) with placeholders so users can fill credentials directly, but never solicit or relay secrets in chat. ใช้เมื่อต้องตรวจสอบความพร้อมหรือเตรียมไฟล์คอนฟิกสำหรับ artifact-sftp
+description: Check and bootstrap Artifact SFTP / Cloudflare R2 (S3) configuration readiness through MCP, and guide owner-side SFTP-to-R2 migration (never soliciting or relaying secrets in chat). ใช้เมื่อต้องตรวจสอบความพร้อม ตั้งค่า R2 เตรียมไฟล์คอนฟิก หรือขอคำแนะนำย้ายจาก SFTP ไป R2 สำหรับ artifact-sftp
 ---
 
 # Artifact SFTP provisioning boundary — MCP-only & Scaffolding
@@ -63,3 +63,19 @@ host-key material, Cloudflare token, or config contents in chat.
 Never include passwords, Cloudflare secrets, private keys, host-key material, or config contents
 in an MCP call, a chat response, a log, or a file. Structure and templates are automated;
 secret values are strictly entered by the user.
+
+## SFTP → Cloudflare R2 migration (owner-only)
+
+When the user asks to migrate existing artifacts from SFTP to Cloudflare R2:
+- **Do NOT** read config files, request credentials, or run credentialed transfers as the AI agent.
+- Share the owner-side CLI command (preview with `--dry-run` first; keep SFTP source intact until R2 URLs are verified) and point to [docs/plans/r2-provisioning-runbook.md](../../docs/plans/r2-provisioning-runbook.md):
+
+```bash
+uv run python tools/migrate_sftp_to_r2.py \
+  --source-config ~/.config/artifact-sftp/config.bak-<stamp> \
+  --target-config ~/.config/artifact-sftp/config \
+  --target-project <project-id> \
+  --dry-run
+```
+
+- For compacting legacy duplicate `--<version>--<timestamp>.html` snapshots into Git `history.bundle` *on the active backend*, use the MCP tool `artifact_sftp_migrate` (`dry_run: true` first, then `confirm: true`).
