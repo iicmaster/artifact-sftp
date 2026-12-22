@@ -73,19 +73,23 @@ def _is_cf_access_redirect(headers_txt: str, target_url: str) -> bool:
     try:
         parsed = urllib.parse.urlsplit(loc)
         target = urllib.parse.urlsplit(target_url)
+        port = parsed.port or 443
+        target_port = target.port or (443 if target.scheme.lower() == "https" else 80)
     except ValueError:
         return False
     if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None:
         return False
     host = (parsed.hostname or "").lower()
-    port = parsed.port or 443
     if not host or not parsed.path.startswith("/cdn-cgi/access/"):
         return False
     if port == 443 and CF_ACCESS_HOST_RE.fullmatch(host):
         return True
     target_host = (target.hostname or "").lower()
-    target_port = target.port or (443 if target.scheme.lower() == "https" else 80)
     return bool(target_host) and host == target_host and port == target_port
+
+
+class SourceLockLostError(RuntimeError):
+    """Raised when the per-slug SFTP source lock is lost during destructive cleanup."""
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -372,9 +376,7 @@ class _SftpSource:
             if name in lines:
                 return "error", None, f"remote file {rpath} exists but could not be downloaded"
             return "absent", None, ""
-        if ls_res.returncode in (124, 255):
-            return "error", None, f"SFTP ls exit {ls_res.returncode} checking {parent}"
-        return "absent", None, ""
+        return "error", None, f"SFTP ls exit {ls_res.returncode} checking {parent}"
 
     def _ssh_list_dir(self, remote_dir: str) -> tuple[bool, list[str], str]:
         res = self._ssh_batch(f'ls -1 "{remote_dir}"\n', timeout=30)
@@ -640,9 +642,25 @@ class _SftpSource:
             return
         self._ssh_batch(f'-rm "{owner_path}"\n-rmdir "{lock_dir}"\n', timeout=30)
 
-    def delete_artifact_and_history(self, ns: str, vis: str, slug: str) -> None:
+    def delete_artifact_and_history(
+        self,
+        ns: str,
+        vis: str,
+        slug: str,
+        *,
+        lock_token: str = "",
+        last_renew: int = 0,
+    ) -> int:
         rdir = f"{self.remote_dir}/{ns}/{vis}/{slug}"
         hkey = f"{self.remote_dir}/_history/{ns}/{vis}/{slug}.bundle"
+
+        def _ensure_lock() -> None:
+            nonlocal last_renew
+            if lock_token and (time.time() - last_renew >= LOCK_RENEW_INTERVAL_SECS):
+                ok_rn, last_renew, rn_err = self.renew_lock(ns, vis, slug, lock_token, last_renew)
+                if not ok_rn:
+                    raise SourceLockLostError(rn_err or f"SFTP lock lost while deleting {ns}/{vis}/{slug}")
+
         if self.use_py:
             try:
                 names = self.sftp.listdir(rdir)
@@ -651,38 +669,46 @@ class _SftpSource:
                     raise RuntimeError(f"SFTP listdir failed during delete for {rdir}: {exc}") from exc
             else:
                 for name in names:
+                    _ensure_lock()
                     try:
                         self.sftp.remove(f"{rdir}/{name}")
                     except Exception as exc:
                         if not self.sftp_mod._remote_enoent(exc):
                             raise RuntimeError(f"SFTP remove failed for {rdir}/{name}: {exc}") from exc
+                _ensure_lock()
                 try:
                     self.sftp.rmdir(rdir)
                 except Exception as exc:
                     if not self.sftp_mod._remote_enoent(exc):
                         raise RuntimeError(f"SFTP rmdir failed for {rdir}: {exc}") from exc
+            _ensure_lock()
             try:
                 self.sftp.remove(hkey)
             except Exception as exc:
                 if not self.sftp_mod._remote_enoent(exc):
                     raise RuntimeError(f"SFTP remove failed for {hkey}: {exc}") from exc
-            return
+            return last_renew
 
         # OpenSSH SFTP path
+        _ensure_lock()
         chk = self._ssh_batch(f'ls "{rdir}"\n')
         if chk.returncode == 0:
+            _ensure_lock()
             rm_res = self._ssh_batch(f'-rm {rdir}/*\nrmdir "{rdir}"\n')
             if rm_res.returncode != 0:
                 raise RuntimeError(f"OpenSSH SFTP delete failed for {rdir}")
         elif chk.returncode in (124, 255):
             raise RuntimeError(f"OpenSSH SFTP unreachable deleting {rdir}")
+        _ensure_lock()
         hchk = self._ssh_batch(f'ls -1 "{hkey}"\n')
         if hchk.returncode == 0:
+            _ensure_lock()
             hrm = self._ssh_batch(f'rm "{hkey}"\n')
             if hrm.returncode != 0:
                 raise RuntimeError(f"OpenSSH SFTP delete failed for {hkey}")
         elif hchk.returncode in (124, 255):
             raise RuntimeError(f"OpenSSH SFTP unreachable deleting {hkey}")
+        return last_renew
 
 
 def _atomic_mirror(
@@ -1163,7 +1189,18 @@ def _migrate_slug(
                     "error_code": "source_lock_lost",
                     "error": rn_err,
                 }
-            source.delete_artifact_and_history(src_ns, vis, slug)
+            try:
+                last_renew = source.delete_artifact_and_history(
+                    src_ns, vis, slug, lock_token=lock_token, last_renew=last_renew
+                )
+            except SourceLockLostError as exc:
+                return {
+                    "source": f"{src_ns}/{vis}/{slug}",
+                    "target": f"{dst_ns}/{vis}/{slug}",
+                    "status": "failed",
+                    "error_code": "source_lock_lost",
+                    "error": str(exc),
+                }
             source_deleted = True
 
         return {

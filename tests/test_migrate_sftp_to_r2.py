@@ -541,8 +541,9 @@ class MigrateSftpToR2Tests(unittest.TestCase):
             self.assertFalse(mig._is_cf_access_redirect("Location: https://evil.example/?x=team.cloudflareaccess.com\r\n", "https://r2.example/apollo/private/doc/"))
             self.assertFalse(mig._is_cf_access_redirect("Location: http://team.cloudflareaccess.com/cdn-cgi/access/login\r\n", "https://r2.example/apollo/private/doc/"))
             self.assertFalse(mig._is_cf_access_redirect("Location: //attacker.example/cdn-cgi/access/login\r\n", "https://r2.example/apollo/private/doc/"))
+            self.assertFalse(mig._is_cf_access_redirect("Location: https://team.cloudflareaccess.com:bad/cdn-cgi/access/login\r\n", "https://r2.example/apollo/private/doc/"))
 
-            # 2. _run_main integration: failed preflight (404 / 200 / spoofed 302) blocks BEFORE R2 writes & deletes
+            # 2. _run_main integration: failed preflight (404 / 200 / spoofed 302) blocks; 403 succeeds
             mock_bin = root / "bin"
             mock_bin.mkdir()
             resp_file = root / "curl.resp"
@@ -572,6 +573,20 @@ class MigrateSftpToR2Tests(unittest.TestCase):
                     self.assertEqual(json.loads(out_pre)["items"][0]["error_code"], expected_code)
                     self.assertEqual(s3.objects, {})
                     self.assertIn("/srv/codex/private/doc/index.html", fs.files)
+
+                # HTTP 403 passes unpatched private-target preflight and migrates cleanly
+                resp_file.write_text("403|", encoding="utf-8")
+                fs_403 = FakeSftpFS({"/srv/codex/private/doc/index.html": b"<html>403-ok</html>"})
+                s3_403 = InMemoryS3()
+                rc_403, out_403, err_403 = self._run_main([
+                    "--source-config", str(src_cfg),
+                    "--target-config", str(dst_cfg),
+                    "--target-project", "apollo",
+                    "--json",
+                ], fs_403, s3_403, patch_preflight=False)
+                self.assertEqual(rc_403, 0, out_403 + err_403)
+                self.assertIn("apollo/private/doc/index.html", s3_403.objects)
+                self.assertIn("_history/apollo/private/doc.bundle", s3_403.objects)
 
             # 3. Active SFTP source lock aborts migration with source_locked (zero R2 writes, zero SFTP deletes)
             lock_dir = "/srv/_history/codex/private/doc.lock"
@@ -736,6 +751,88 @@ for line in open(batch, encoding="utf-8"):
                 self.assertGreaterEqual(new_rn, last_rn)
                 src.release_lock("codex", "private", "ssh-doc", tok)
                 self.assertFalse(lock_dir.exists())
+
+    def test_delete_source_in_loop_renewal_mid_delete_loss_and_unlistable_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_cfg, dst_cfg, _, _ = self._base_configs(root, target_v2=True)
+            lock_dir = "/srv/_history/codex/private/doc.lock"
+
+            # 1. Slow per-file remove() (>300s total during cleanup) renews cleanly and completes
+            fs_slow = FakeSftpFS({
+                "/srv/codex/private/doc/index.html": b"<html>v6</html>",
+                "/srv/codex/private/doc/doc--1--20260801T000000Z.html": b"<html>v1</html>",
+                "/srv/codex/private/doc/doc--2--20260802T000000Z.html": b"<html>v2</html>",
+                "/srv/codex/private/doc/doc--3--20260803T000000Z.html": b"<html>v3</html>",
+                "/srv/codex/private/doc/doc--4--20260804T000000Z.html": b"<html>v4</html>",
+                "/srv/codex/private/doc/doc--5--20260805T000000Z.html": b"<html>v5</html>",
+            })
+            s3_slow = InMemoryS3()
+            del_clock = [1800000000.0]
+            orig_rm = fs_slow.remove
+
+            def _slow_rm(rpath: str) -> None:
+                if rpath.startswith("/srv/codex/private/doc/"):
+                    del_clock[0] += 70.0
+                orig_rm(rpath)
+
+            fs_slow.remove = _slow_rm
+            with mock.patch.object(mig.time, "time", side_effect=lambda: del_clock[0]):
+                rc_s, out_s, err_s = self._run_main([
+                    "--source-config", str(src_cfg),
+                    "--target-config", str(dst_cfg),
+                    "--target-project", "apollo",
+                    "--delete-source", "--json",
+                ], fs_slow, s3_slow)
+            self.assertEqual(rc_s, 0, out_s + err_s)
+            self.assertGreater(del_clock[0] - 1800000000.0, 300.0)
+            self.assertGreaterEqual(sum(1 for ev in fs_slow.lock_events if ev[0] == "renew"), 5)
+
+            # 2. Mid-delete lock loss (+301s + stolen owner) stops remaining deletes and preserves foreign lock
+            fs_mid = FakeSftpFS({
+                "/srv/codex/private/doc/index.html": b"<html>v3</html>",
+                "/srv/codex/private/doc/doc--1--20260801T000000Z.html": b"<html>v1</html>",
+                "/srv/codex/private/doc/doc--2--20260802T000000Z.html": b"<html>v2</html>",
+            })
+            s3_mid = InMemoryS3()
+            mid_clock = [1800000000.0]
+            orig_mid_rm = fs_mid.remove
+            steal_done = [False]
+
+            def _steal_mid_rm(rpath: str) -> None:
+                orig_mid_rm(rpath)
+                if not steal_done[0] and rpath.startswith("/srv/codex/private/doc/"):
+                    steal_done[0] = True
+                    mid_clock[0] += 301.0
+                    for k in [k for k in list(fs_mid.files) if k.startswith(lock_dir + "/")]:
+                        del fs_mid.files[k]
+                    fs_mid.files[lock_dir + "/owner.thief"] = f"{int(mid_clock[0]):010d}:thief\n".encode("utf-8")
+
+            fs_mid.remove = _steal_mid_rm
+            with mock.patch.object(mig.time, "time", side_effect=lambda: mid_clock[0]):
+                rc_m, out_m, _ = self._run_main([
+                    "--source-config", str(src_cfg),
+                    "--target-config", str(dst_cfg),
+                    "--target-project", "apollo",
+                    "--delete-source", "--json",
+                ], fs_mid, s3_mid)
+            self.assertEqual(rc_m, 5)
+            self.assertEqual(json.loads(out_m)["items"][0]["error_code"], "source_lock_lost")
+            self.assertTrue(any(k.startswith("/srv/codex/private/doc/") for k in fs_mid.files))
+            self.assertIn(lock_dir + "/owner.thief", fs_mid.files)
+
+            # 3. OpenSSH get_file returns "error" (never "absent") when parent dir is unlistable
+            src_ssh = mig._SftpSource.__new__(mig._SftpSource)
+            src_ssh.use_py = False
+            src_ssh._root_alive = lambda: True
+
+            def _deny_batch(cmd: str, timeout: int = 30):
+                return subprocess.CompletedProcess(args=["sftp"], returncode=1, stdout="", stderr="Permission denied")
+
+            src_ssh._ssh_batch = _deny_batch
+            st_g, _, err_g = src_ssh.get_file("/srv/_history/codex/private/doc.bundle", root / "out.bundle", max_bytes=mig.MAX_BUNDLE_BYTES)
+            self.assertEqual(st_g, "error")
+            self.assertIn("SFTP ls exit 1", err_g)
 
 
 if __name__ == "__main__":

@@ -131,8 +131,6 @@ for line in lines:
         else:
             rc = 0
     if rc != 0 and not ignore:
-        if os.environ.get("MOCK_LOCK_SWAP_ON_FAIL"):
-            pass
         sys.exit(rc)
 if os.environ.get("MOCK_SWAP_LOCK_DIR") and any("owner." in ln and ln.startswith("put ") for ln in lines):
     # Optional hook: simulate another owner replacing the lock dir right after stage/put.
@@ -1378,6 +1376,10 @@ MOCK_HISTORY_HTTP_CODE=302 MOCK_HISTORY_LOCATION='https://evil.example/?next=tea
   expect 8 "private /_history spoofed cloudflareaccess query refuses" -- bash "$PUB" --slug hist-spoof2 "$good"
 ! grep -q '^put ' "$MOCK_LOG" && echo "PASS spoofed cloudflareaccess query blocks before upload" || { echo "FAIL: spoof2 uploaded"; fails=$((fails+1)); }
 rm -f "$MOCK_LOG"
+MOCK_HISTORY_HTTP_CODE=302 MOCK_HISTORY_LOCATION='https://team.cloudflareaccess.com:bad/cdn-cgi/access/login' \
+  expect 8 "private /_history malformed port redirect refuses" -- bash "$PUB" --slug hist-badport "$good"
+! grep -q '^put ' "$MOCK_LOG" && echo "PASS malformed port redirect on /_history blocks before upload" || { echo "FAIL: badport uploaded"; fails=$((fails+1)); }
+rm -f "$MOCK_LOG"
 MOCK_HISTORY_HTTP_CODE=404 expect 8 "legacy private /_history 404 refuses" -- bash "$PUB" --slug hist-404-leg "$good"
 ! grep -q '^put ' "$MOCK_LOG" && echo "PASS legacy /_history 404 blocks before upload" || { echo "FAIL: legacy 404 uploaded"; fails=$((fails+1)); }
 
@@ -1391,6 +1393,15 @@ if ! grep -q 'index\.html\.tmp' "$MOCK_LOG" && [ -f "$MOCK_LOCK_FS/domains/examp
   echo "PASS SFTP lock contention blocks before upload and preserves active owner"
 else
   echo "FAIL: lock contention uploaded or disturbed active owner"; cat "$MOCK_LOG"; fails=$((fails+1))
+fi
+
+# 4e-del. SFTP --delete honors active lock contention before removing index or history bundle
+rm -f "$MOCK_LOG"
+MOCK_LOCK_ROOT="$MOCK_LOCK_FS" expect 5 "SFTP --delete lock contention aborts before removal" -- bash "$PUB" --delete locked-slug
+if ! grep -qE 'locked-slug/|\.bundle"' "$MOCK_LOG" && [ -f "$MOCK_LOCK_FS/domains/example.invalid/public_html/_history/codex/private/locked-slug.lock/owner.active" ]; then
+  echo "PASS SFTP --delete lock contention blocks before removal and preserves active owner"
+else
+  echo "FAIL: --delete bypassed active lock"; cat "$MOCK_LOG"; fails=$((fails+1))
 fi
 
 # 4e2. OpenSSH stale lock (>300s) is atomically reclaimed, publish succeeds (rc=0), and lock+stage are cleaned up
@@ -1513,10 +1524,16 @@ fi
 : > "$PY_SFTP_LOG"
 py_del_rc=0
 env PATH="$PY_SFTP_BIN:$PATH" PY_SFTP_LOG="$PY_SFTP_LOG" bash "$PUB" --delete py-slug >"$WORK/out" 2>"$WORK/py-del.err" || py_del_rc=$?
-if [ "$py_del_rc" -eq 0 ] && grep -q 'delete_file domains/example.invalid/public_html/_history/codex/private/py-slug.bundle' "$PY_SFTP_LOG"; then
-  echo "PASS USE_PY=1 unpublish calls delete_file on remote history bundle"
+d_acq=$(grep -n '^sftp_helper .* acquire_lock ' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
+d_dir=$(grep -n '^sftp_helper .* delete ' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
+d_rn=$(grep -n '^sftp_helper .* renew_lock ' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
+d_df=$(grep -n '^sftp_helper .* delete_file domains/example.invalid/public_html/_history/codex/private/py-slug.bundle' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
+d_rel=$(grep -n '^sftp_helper .* release_lock ' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
+if [ "$py_del_rc" -eq 0 ] && [ -n "$d_acq" ] && [ -n "$d_dir" ] && [ -n "$d_rn" ] && [ -n "$d_df" ] && [ -n "$d_rel" ] \
+   && [ "$d_acq" -lt "$d_dir" ] && [ "$d_dir" -lt "$d_rn" ] && [ "$d_rn" -lt "$d_df" ] && [ "$d_df" -lt "$d_rel" ]; then
+  echo "PASS USE_PY=1 unpublish executes acquire_lock -> delete -> renew_lock -> delete_file -> release_lock"
 else
-  echo "FAIL: USE_PY=1 delete (rc=$py_del_rc)"; cat "$PY_SFTP_LOG"; sed 's/^/  | /' "$WORK/py-del.err"; fails=$((fails+1))
+  echo "FAIL: USE_PY=1 delete (rc=$py_del_rc acq=$d_acq del=$d_dir rn=$d_rn df=$d_df rel=$d_rel)"; cat "$PY_SFTP_LOG"; sed 's/^/  | /' "$WORK/py-del.err"; fails=$((fails+1))
 fi
 mv "$cfg.before-pysftp" "$cfg"
 chmod 600 "$cfg"

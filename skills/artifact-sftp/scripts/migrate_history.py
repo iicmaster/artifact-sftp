@@ -66,18 +66,18 @@ def _is_cf_access_redirect(headers_txt: str, target_url: str) -> bool:
     try:
         parsed = urllib.parse.urlsplit(loc)
         target = urllib.parse.urlsplit(target_url)
+        port = parsed.port or 443
+        target_port = target.port or (443 if target.scheme.lower() == "https" else 80)
     except ValueError:
         return False
     if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None:
         return False
     host = (parsed.hostname or "").lower()
-    port = parsed.port or 443
     if not host or not parsed.path.startswith("/cdn-cgi/access/"):
         return False
     if port == 443 and CF_ACCESS_HOST_RE.fullmatch(host):
         return True
     target_host = (target.hostname or "").lower()
-    target_port = target.port or (443 if target.scheme.lower() == "https" else 80)
     return bool(target_host) and host == target_host and port == target_port
 
 EXIT_OK = 0

@@ -228,7 +228,8 @@ PYEOF
 }
 
 acquire_history_lock() {
-  local now stage_dir owner_name stage_owner owner_tmp b ls_out entry lf held_raw head now_check stale_entries=() removed_any=0
+  local now stage_dir owner_name stage_owner owner_tmp b ls_out entry lf held_raw head now_check stale_entries=() removed_any=0 del_suffix=''
+  [ "$MODE" = delete ] && del_suffix=' — nothing was deleted'
   HISTORY_LOCK_DIR="$HISTORY_PARENT/${SLUG}.lock"
   LOCK_TOKEN="$$.${RANDOM}.$(LC_ALL=C od -An -N6 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || printf '%s' "${RANDOM}")"
   now=$(date -u +%s)
@@ -238,10 +239,10 @@ acquire_history_lock() {
     out_epoch=$(_timeout 30 "$PY" "$HELPER" acquire_lock "$HISTORY_LOCK_DIR" "$LOCK_TOKEN" 2>"$ERR_TMP") || lock_rc=$?
     if [ "$lock_rc" -eq 5 ]; then
       lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
-      die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}"
+      die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}$del_suffix"
     elif [ "$lock_rc" -ne 0 ]; then
       lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
-      die 5 "could not acquire SFTP publish lock $HISTORY_LOCK_DIR (exit $lock_rc${lreason:+: $lreason})"
+      die 5 "could not acquire SFTP publish lock $HISTORY_LOCK_DIR (exit $lock_rc${lreason:+: $lreason})$del_suffix"
     fi
     rm -f "$ERR_TMP"; ERR_TMP=''
     out_epoch=$(printf '%s\n' "$out_epoch" | tail -n1 | tr -d ' \r\n')
@@ -282,7 +283,7 @@ acquire_history_lock() {
     lreason=$(cat "$ERR_TMP" 2>/dev/null || true)
     rm -f "$BATCH" "$owner_tmp" "$ERR_TMP"; BATCH=''; ERR_TMP=''
     _cleanup_lock_stage
-    die 5 "could not stage SFTP publish lock $HISTORY_LOCK_DIR${lreason:+: $lreason}"
+    die 5 "could not stage SFTP publish lock $HISTORY_LOCK_DIR${lreason:+: $lreason}$del_suffix"
   fi
   rm -f "$BATCH" "$owner_tmp"; BATCH=''
 
@@ -310,7 +311,7 @@ acquire_history_lock() {
     lreason=$(cat "$ERR_TMP" 2>/dev/null || true)
     rm -f "$b" "$ERR_TMP"; ERR_TMP=''
     _cleanup_lock_stage
-    die 5 "concurrent publish lock held or could not create $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}"
+    die 5 "concurrent publish lock held or could not create $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}$del_suffix"
   fi
 
   now_check=$(date -u +%s)
@@ -320,7 +321,7 @@ acquire_history_lock() {
       if ! [[ "$entry" =~ ^owner\.[A-Za-z0-9._-]{1,64}$ ]] && [ "$entry" != "nonce" ]; then
         rm -f "$ls_out" "$ERR_TMP"; ERR_TMP=''
         _cleanup_lock_stage
-        die 5 "concurrent publish lock held (unknown entry) on $HISTORY_LOCK_DIR"
+        die 5 "concurrent publish lock held (unknown entry) on $HISTORY_LOCK_DIR$del_suffix"
       fi
       lf=$(mktemp); b=$(mktemp)
       printf 'get "%s/%s" "%s"\n' "$HISTORY_LOCK_DIR" "$entry" "$lf" > "$b"
@@ -335,7 +336,7 @@ acquire_history_lock() {
       if ! [[ "$head" =~ ^[0-9]+$ ]] || [ "$((now_check - head))" -le "$LOCK_STALE_SECS" ]; then
         rm -f "$ls_out" "$ERR_TMP"; ERR_TMP=''
         _cleanup_lock_stage
-        die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly"
+        die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly$del_suffix"
       fi
       stale_entries+=("$entry")
     done < "$ls_out"
@@ -351,7 +352,7 @@ acquire_history_lock() {
     if [ "$removed_any" -ne 1 ]; then
       rm -f "$ERR_TMP"; ERR_TMP=''
       _cleanup_lock_stage
-      die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly"
+      die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly$del_suffix"
     fi
   else
     rm -f "$ls_out"
@@ -362,7 +363,7 @@ acquire_history_lock() {
   if ! _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1; then
     rm -f "$b" "$ERR_TMP"; ERR_TMP=''
     _cleanup_lock_stage
-    die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly"
+    die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly$del_suffix"
   fi
   rm -f "$b"
 
@@ -377,7 +378,7 @@ acquire_history_lock() {
   lreason=$(cat "$ERR_TMP" 2>/dev/null || true)
   rm -f "$b" "$ERR_TMP"; ERR_TMP=''
   _cleanup_lock_stage
-  die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}"
+  die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}$del_suffix"
 }
 
 renew_history_lock() {
@@ -700,10 +701,14 @@ if [ "$MODE" = delete ]; then
     _timeout 90 "$PY" "$S3_HELPER" delete "$RPATH" >&2 || die 5 "s3 delete failed for $RPATH"
     _timeout 90 "$PY" "$S3_HELPER" delete_key "$HISTORY_RKEY" >&2 || die 5 "s3 history delete failed for $HISTORY_RKEY"
   elif [ "$USE_PY" = 1 ]; then
+    acquire_history_lock
     # Helper contract: ENOENT -> 0 (idempotent), any real failure -> 4 -> die.
     _timeout 90 "$PY" "$HELPER" delete "$RPATH" >&2 || die 5 "delete failed for $RPATH"
+    renew_history_lock
     _timeout 90 "$PY" "$HELPER" delete_file "$HISTORY_RKEY" >&2 || die 5 "history delete failed for $HISTORY_RKEY"
+    release_history_lock
   else
+    acquire_history_lock
     CHECK_BATCH=$(mktemp)
     printf 'ls "%s"\n' "$RPATH" > "$CHECK_BATCH"
     check=0; _timeout 90 sftp -q "${SSH_OPTS[@]}" -b "$CHECK_BATCH" "$DEST" >/dev/null 2>&1 || check=$?
@@ -737,6 +742,7 @@ if [ "$MODE" = delete ]; then
     rm -f "$hcheck_batch"
     hcheck_out=$(printf '%s\n' "$hcheck_out" | tr -d '\r')
     if [ "$hcheck" -eq 0 ]; then
+      renew_history_lock
       BATCH=$(mktemp)
       printf 'rm "%s"\n' "$HISTORY_RKEY" > "$BATCH"
       run_sftp "$BATCH" || die 5 "could not delete remote history bundle $HISTORY_RKEY"
@@ -753,6 +759,7 @@ if [ "$MODE" = delete ]; then
       rm -f "$hls_batch"
       if [ "$hls_rc" -eq 0 ]; then
         if printf '%s\n' "$hls_out" | tr -d '\r' | grep -qE "(^|/)${SLUG}\.bundle$"; then
+          renew_history_lock
           BATCH=$(mktemp)
           printf 'rm "%s"\n' "$HISTORY_RKEY" > "$BATCH"
           run_sftp "$BATCH" || die 5 "could not delete remote history bundle $HISTORY_RKEY"
@@ -762,6 +769,7 @@ if [ "$MODE" = delete ]; then
         die 5 "could not verify whether remote history bundle $HISTORY_RKEY exists for delete (sftp exit $hls_rc)"
       fi
     fi
+    release_history_lock
   fi
   if [ -f "$MANIFEST" ]; then
     grep -vxF "$NS/$VIS/$SLUG" "$MANIFEST" > "$MANIFEST.new" || true
@@ -834,18 +842,18 @@ if loc.startswith("/") and not loc.startswith("//"):
 try:
     parsed = urllib.parse.urlsplit(loc)
     target = urllib.parse.urlsplit(target_url)
+    port = parsed.port or 443
+    target_port = target.port or (443 if target.scheme.lower() == "https" else 80)
 except ValueError:
     raise SystemExit(1)
 if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None:
     raise SystemExit(1)
 host = (parsed.hostname or "").lower()
-port = parsed.port or 443
 if not host or not parsed.path.startswith("/cdn-cgi/access/"):
     raise SystemExit(1)
 if port == 443 and CF_ACCESS_HOST_RE.fullmatch(host):
     raise SystemExit(0)
 target_host = (target.hostname or "").lower()
-target_port = target.port or (443 if target.scheme.lower() == "https" else 80)
 raise SystemExit(0 if (target_host and host == target_host and port == target_port) else 1)
 PYEOF
 }
