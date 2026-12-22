@@ -360,8 +360,16 @@ class MigrateSftpToR2Tests(unittest.TestCase):
                 "/srv/codex/private/slug1/index.html": b"<html>live</html>",
             })
             s3 = InMemoryS3()
+            r2_html = root / "r2-v2.html"
+            r2_html.write_bytes(b"<html>r2-only-v2</html>")
+            r2_bundle = root / "r2.bundle"
+            subprocess.run(
+                [sys.executable, str(HB), "commit", str(r2_html), str(r2_bundle), "2", "20260802T000000Z"],
+                env=dict(os.environ, ARTIFACT_SFTP_MCP_CALL="1"),
+                check=True, stdout=subprocess.DEVNULL,
+            )
             s3.objects["codex/private/slug1/index.html"] = (b"<html>old</html>", '"old-idx"')
-            s3.objects["_history/codex/private/slug1.bundle"] = (b"old-bundle", '"etag-existing"')
+            s3.objects["_history/codex/private/slug1.bundle"] = (r2_bundle.read_bytes(), '"etag-existing"')
 
             # 1. Overwrite conflict (412) aborts BEFORE uploading index.html
             s3.conflict_next = True
@@ -389,7 +397,7 @@ class MigrateSftpToR2Tests(unittest.TestCase):
             # 3. Verified overwrite + --delete-source removes SFTP slug dir + history bundle
             s3.corrupt_readback = False
             fs.files["/srv/codex/private/slug1/index.html"] = b"<html>new</html>"
-            # Seed valid bundle on SFTP so overwrite merges cleanly
+            # Seed valid bundles on both SFTP (v1) and R2 (v2) so overwrite merges cleanly without data loss
             src_html = root / "s.html"
             src_html.write_bytes(b"<html>old-sftp</html>")
             src_bundle = root / "src.bundle"
@@ -399,12 +407,16 @@ class MigrateSftpToR2Tests(unittest.TestCase):
                 check=True, stdout=subprocess.DEVNULL,
             )
             fs.files["/srv/_history/codex/private/slug1.bundle"] = src_bundle.read_bytes()
+            s3.objects["_history/codex/private/slug1.bundle"] = (r2_bundle.read_bytes(), '"etag-existing"')
             rc_ok, out_ok, err_ok = self._run_main([
                 "--source-config", str(src_cfg),
                 "--target-config", str(dst_cfg),
                 "--overwrite", "--delete-source", "--json",
             ], fs, s3)
             self.assertEqual(rc_ok, 0, out_ok + err_ok)
+            merged_r2 = s3.objects["_history/codex/private/slug1.bundle"][0]
+            self.assertEqual(_extract(merged_r2, "1", root), b"<html>old-sftp</html>")
+            self.assertEqual(_extract(merged_r2, "2", root), b"<html>r2-only-v2</html>")
             self.assertTrue(json.loads(out_ok)["items"][0]["source_deleted"])
             self.assertNotIn("/srv/codex/private/slug1/index.html", fs.files)
             self.assertNotIn("/srv/_history/codex/private/slug1.bundle", fs.files)

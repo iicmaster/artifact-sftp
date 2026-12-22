@@ -190,7 +190,35 @@ LOCAL_BUNDLE_TMP=''
 REMOTE_BUNDLE_TMP=''
 LIVE_INDEX=''
 ERR_TMP=''
+MERGED_SEED_TMP=''
+HISTORY_LOCK_DIR=''
+LOCK_NONCE=''
+HISTORY_LOCK_HELD=0
+release_history_lock() {
+  if [ "$HISTORY_LOCK_HELD" -ne 1 ] || [ -z "$HISTORY_LOCK_DIR" ]; then
+    return 0
+  fi
+  HISTORY_LOCK_HELD=0
+  if [ "${STORAGE_DRIVER:-}" = "s3" ]; then
+    return 0
+  fi
+  if [ "${USE_PY:-0}" = 1 ]; then
+    _timeout 30 "$PY" "$HELPER" release_lock "$HISTORY_LOCK_DIR" "$LOCK_NONCE" >/dev/null 2>&1 || true
+  else
+    local rb
+    rb=$(mktemp 2>/dev/null || true)
+    if [ -n "$rb" ]; then
+      {
+        printf -- '-rm "%s/nonce"\n' "$HISTORY_LOCK_DIR"
+        printf -- '-rmdir "%s"\n' "$HISTORY_LOCK_DIR"
+      } > "$rb"
+      _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$rb" "$DEST" >/dev/null 2>&1 || true
+      rm -f "$rb"
+    fi
+  fi
+}
 cleanup() {
+  release_history_lock
   if [ -n "$CLEANUP_KEY" ]; then rm -f "$CLEANUP_KEY"; fi
   if [ -n "$BATCH" ]; then rm -f "$BATCH"; fi
   if [ -n "$STAMPED" ]; then rm -f "$STAMPED"; fi
@@ -202,6 +230,7 @@ cleanup() {
   if [ -n "$LOCAL_BUNDLE_DIR" ]; then rm -rf "$LOCAL_BUNDLE_DIR"; fi
   if [ -n "$LOCAL_BUNDLE_TMP" ]; then rm -f "$LOCAL_BUNDLE_TMP"; fi
   if [ -n "$REMOTE_BUNDLE_TMP" ]; then rm -f "$REMOTE_BUNDLE_TMP"; fi
+  if [ -n "$MERGED_SEED_TMP" ]; then rm -f "$MERGED_SEED_TMP"; fi
   if [ -n "$ERR_TMP" ]; then rm -f "$ERR_TMP"; fi
 }
 trap cleanup EXIT
@@ -528,44 +557,45 @@ URL="$PUBLIC_BASE_URL/$NS/$VIS/$SLUG/"
 # else (e.g. a bare 404 from an unprotected origin, DNS failure) is
 # inconclusive: an unprotected origin would start serving content right after
 # this publish, so an unproven gate refuses publication.
-if [ "$MODE" = publish ] && [ "${PROFILE_VERSION:-}" = 2 ] && [ "$VIS" = private ] && [ "$DRY" = 0 ]; then
-  pre_code=$(mktemp); pre_out=$(mktemp); pre_rc=0
-  _timeout 45 curl -q -sS -o "$pre_out" -w '%{http_code}' --max-time 40 "$URL" > "$pre_code" 2>/dev/null || pre_rc=$?
-  pre_status=$(cat "$pre_code" 2>/dev/null || true); rm -f "$pre_code" "$pre_out"
-  case "$pre_status" in
-    301|302|303|307|308|401|403)
-      err "pre-flight: /$PROJECT/private/ is Access-gated (HTTP $pre_status from the anonymous probe)"
+is_gated_http_response() { # <http_code> <headers_file> -> 0 gated | 1 exposed(200) | 2 inconclusive
+  local code=$1 hdr_file=$2
+  case "$code" in
+    401|403) return 0 ;;
+    301|302|303|307|308)
+      if grep -qiE '^location:.*(cloudflareaccess\.com|/cdn-cgi/access/)' "$hdr_file"; then
+        return 0
+      fi
+      return 2
       ;;
-    200)
-      die 7 "CRITICAL_SECURITY_FAILURE: pre-flight fetched the private path anonymously (HTTP 200) — Cloudflare Access is missing or does not cover /$PROJECT/private/. Nothing was uploaded; fix the Access application, then republish."
-      ;;
-    *)
-      die 8 "pre-flight could not prove that /$PROJECT/private/ is Access-gated (anonymous probe: HTTP ${pre_status:-none}, curl rc=$pre_rc). An unprotected origin would serve content right after this publish, so an unproven gate refuses it. Nothing was uploaded."
-      ;;
+    200) return 1 ;;
+    *) return 2 ;;
   esac
-  pre_h_url="$PUBLIC_BASE_URL/_history/$NS/$VIS/$SLUG.bundle"
-  pre_h_code=$(mktemp); pre_h_out=$(mktemp); pre_h_rc=0
-  _timeout 45 curl -q -sS -o "$pre_h_out" -w '%{http_code}' --max-time 40 "$pre_h_url" > "$pre_h_code" 2>/dev/null || pre_h_rc=$?
-  pre_h_status=$(cat "$pre_h_code" 2>/dev/null || true); rm -f "$pre_h_code" "$pre_h_out"
-  case "$pre_h_status" in
-    301|302|303|307|308|401|403)
-      err "pre-flight: /_history/$NS/$VIS/ is blocked/gated (HTTP $pre_h_status from the anonymous probe)"
-      ;;
-    200)
-      die 7 "CRITICAL_SECURITY_FAILURE: pre-flight fetched private history bundle path anonymously (HTTP 200) — block /_history/* at your WAF or Cloudflare Access before publishing. Nothing was uploaded."
-      ;;
-    *)
-      die 8 "pre-flight could not prove that /_history/$NS/$VIS/ is blocked or Access-gated (anonymous probe: HTTP ${pre_h_status:-none}, curl rc=$pre_h_rc). Configure a WAF block or Cloudflare Access rule on /_history/* before publishing private content. Nothing was uploaded."
-      ;;
-  esac
-elif [ "$MODE" = publish ] && [ "$VIS" = private ] && [ "$DRY" = 0 ]; then
-  pre_h_url="$PUBLIC_BASE_URL/_history/$NS/$VIS/$SLUG.bundle"
-  pre_h_code=$(mktemp); pre_h_out=$(mktemp); pre_h_rc=0
-  _timeout 45 curl -q -sS -o "$pre_h_out" -w '%{http_code}' --max-time 40 "$pre_h_url" > "$pre_h_code" 2>/dev/null || pre_h_rc=$?
-  pre_h_status=$(cat "$pre_h_code" 2>/dev/null || true); rm -f "$pre_h_code" "$pre_h_out"
-  if [ "$pre_h_status" = 200 ]; then
-    die 7 "CRITICAL_SECURITY_FAILURE: pre-flight fetched private history bundle path anonymously (HTTP 200) — block /_history/* at your WAF or web server before publishing. Nothing was uploaded."
+}
+
+if [ "$MODE" = publish ] && [ "$VIS" = private ] && [ "$DRY" = 0 ]; then
+  if [ "${PROFILE_VERSION:-}" = 2 ]; then
+    pre_hdr=$(mktemp); pre_out=$(mktemp); pre_rc=0
+    pre_status=$(_timeout 45 curl -q -sS -o "$pre_out" -D "$pre_hdr" -w '%{http_code}' --max-time 40 "$URL" 2>/dev/null) || pre_rc=$?
+    gate_rc=0
+    is_gated_http_response "${pre_status:-}" "$pre_hdr" || gate_rc=$?
+    rm -f "$pre_hdr" "$pre_out"
+    case "$gate_rc" in
+      0) err "pre-flight: /$PROJECT/private/ is Access-gated (HTTP $pre_status from the anonymous probe)" ;;
+      1) die 7 "CRITICAL_SECURITY_FAILURE: pre-flight fetched the private path anonymously (HTTP 200) — Cloudflare Access is missing or does not cover /$PROJECT/private/. Nothing was uploaded; fix the Access application, then republish." ;;
+      *) die 8 "pre-flight could not prove that /$PROJECT/private/ is Access-gated (anonymous probe: HTTP ${pre_status:-none}, curl rc=$pre_rc). An unprotected origin would serve content right after this publish, so an unproven gate refuses it. Nothing was uploaded." ;;
+    esac
   fi
+  pre_h_url="$PUBLIC_BASE_URL/_history/$NS/$VIS/$SLUG.bundle"
+  pre_h_hdr=$(mktemp); pre_h_out=$(mktemp); pre_h_rc=0
+  pre_h_status=$(_timeout 45 curl -q -sS -o "$pre_h_out" -D "$pre_h_hdr" -w '%{http_code}' --max-time 40 "$pre_h_url" 2>/dev/null) || pre_h_rc=$?
+  h_gate_rc=0
+  is_gated_http_response "${pre_h_status:-}" "$pre_h_hdr" || h_gate_rc=$?
+  rm -f "$pre_h_hdr" "$pre_h_out"
+  case "$h_gate_rc" in
+    0) err "pre-flight: /_history/$NS/$VIS/ is blocked/Access-gated (HTTP $pre_h_status from the anonymous probe)" ;;
+    1) die 7 "CRITICAL_SECURITY_FAILURE: pre-flight fetched private history bundle path anonymously (HTTP 200) — block /_history/* at your WAF, web server, or Cloudflare Access before publishing. Nothing was uploaded." ;;
+    *) die 8 "pre-flight could not prove that /_history/$NS/$VIS/ is blocked or Access-gated (anonymous probe: HTTP ${pre_h_status:-none}, curl rc=$pre_h_rc). Configure a WAF/server 403 block or Cloudflare Access rule on /_history/* before publishing private content. Nothing was uploaded." ;;
+  esac
 fi
 
 LOCAL_DOCS_DIR="$PWD/docs"
@@ -703,6 +733,47 @@ if [ "$FORCE" -ne 1 ] && ! grep -qxF "$NS/$VIS/$SLUG" "$MANIFEST" 2>/dev/null; t
 fi
 
 # ---------- sync remote history bundle + compute next version ----------
+# For SFTP backends, serialize the entire read-modify-write sequence with an
+# atomic per-slug mkdir lock so concurrent publishers cannot overwrite each other.
+if [ "$STORAGE_DRIVER" != "s3" ]; then
+  HISTORY_LOCK_DIR="$HISTORY_PARENT/${SLUG}.lock"
+  LOCK_NONCE="$$.$(date -u +%s).${RANDOM}"
+  lock_rc=0
+  ERR_TMP=$(mktemp)
+  if [ "$USE_PY" = 1 ]; then
+    _timeout 30 "$PY" "$HELPER" acquire_lock "$HISTORY_LOCK_DIR" "$LOCK_NONCE" 2>"$ERR_TMP" || lock_rc=$?
+    if [ "$lock_rc" -eq 5 ]; then
+      lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+      die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}"
+    elif [ "$lock_rc" -ne 0 ]; then
+      lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+      die 5 "could not acquire SFTP publish lock $HISTORY_LOCK_DIR (exit $lock_rc${lreason:+: $lreason})"
+    fi
+    HISTORY_LOCK_HELD=1
+    rm -f "$ERR_TMP"; ERR_TMP=''
+  else
+    BATCH=$(mktemp)
+    {
+      printf -- '-mkdir %s/_history\n' "$REMOTE_DIR"
+      printf -- '-mkdir %s/_history/%s\n' "$REMOTE_DIR" "$NS"
+      printf -- '-mkdir %s\n' "$HISTORY_PARENT"
+      printf 'mkdir "%s"\n' "$HISTORY_LOCK_DIR"
+    } > "$BATCH"
+    if ! run_sftp "$BATCH" 2>"$ERR_TMP"; then
+      lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$BATCH" "$ERR_TMP"; BATCH=''; ERR_TMP=''
+      die 5 "concurrent publish lock held or could not create $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}"
+    fi
+    rm -f "$BATCH" "$ERR_TMP"; BATCH=''; ERR_TMP=''
+    HISTORY_LOCK_HELD=1
+    NONCE_TMP=$(mktemp)
+    printf '%s\n' "$LOCK_NONCE" > "$NONCE_TMP"
+    BATCH=$(mktemp)
+    printf 'put "%s" "%s/nonce"\n' "$NONCE_TMP" "$HISTORY_LOCK_DIR" > "$BATCH"
+    run_sftp "$BATCH" >/dev/null 2>&1 || true
+    rm -f "$BATCH" "$NONCE_TMP"; BATCH=''
+  fi
+fi
+
 REMOTE_BUNDLE_EXISTS=0
 REMOTE_BUNDLE_ETAG='*'
 REMOTE_INDEX_ETAG='*'
@@ -839,13 +910,13 @@ if [ "$REMOTE_BUNDLE_EXISTS" -eq 1 ]; then
   bundle_ver=$((10#$bundle_ver))
 fi
 
-# When remote bundle is absent (e.g. republishing after artifact_sftp_unpublish),
-# preserve retained local history.bundle and continue versioning from it.
+# Preserve retained local history.bundle even when remote bundle exists (merge +
+# conflict-check both bundles), and when remote bundle is absent (e.g. republish
+# after artifact_sftp_unpublish).
 SEED_BUNDLE_PATH=''
 local_bundle_ver=0
-if [ "$REMOTE_BUNDLE_EXISTS" -eq 1 ]; then
-  SEED_BUNDLE_PATH="$REMOTE_BUNDLE_TMP"
-elif [ -L "$LOCAL_BUNDLE_PATH" ]; then
+LOCAL_BUNDLE_VALID=0
+if [ -L "$LOCAL_BUNDLE_PATH" ]; then
   die 9 "local history bundle must not be a symlink: $LOCAL_BUNDLE_PATH"
 elif [ -e "$LOCAL_BUNDLE_PATH" ]; then
   [ -f "$LOCAL_BUNDLE_PATH" ] || die 9 "local history bundle is not a regular file: $LOCAL_BUNDLE_PATH"
@@ -860,6 +931,24 @@ elif [ -e "$LOCAL_BUNDLE_PATH" ]; then
   local_bundle_ver=$(printf '%s\n' "$lb_inspect_out" | sed -n 's/^version: //p' | head -n1)
   [[ "$local_bundle_ver" =~ ^[0-9]+$ ]] || die 9 "retained local history bundle inspect returned non-numeric version: '${local_bundle_ver:-}'"
   local_bundle_ver=$((10#$local_bundle_ver))
+  LOCAL_BUNDLE_VALID=1
+fi
+
+if [ "$REMOTE_BUNDLE_EXISTS" -eq 1 ] && [ "$LOCAL_BUNDLE_VALID" -eq 1 ]; then
+  EMPTY_MF=$(mktemp)
+  printf '[]\n' > "$EMPTY_MF"
+  MERGED_SEED_TMP=$(mktemp)
+  rm -f "$MERGED_SEED_TMP"
+  ERR_TMP=$(mktemp)
+  if ! _timeout 90 "$PY" "$HISTORY_HELPER" import-series "$EMPTY_MF" "$MERGED_SEED_TMP" "$REMOTE_BUNDLE_TMP" "$LOCAL_BUNDLE_PATH" >/dev/null 2>"$ERR_TMP"; then
+    mreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$EMPTY_MF" "$ERR_TMP"; ERR_TMP=''
+    die 5 "local and remote history bundles conflict for $HISTORY_RKEY — refusing to drop history${mreason:+: $mreason}"
+  fi
+  rm -f "$EMPTY_MF" "$ERR_TMP"; ERR_TMP=''
+  SEED_BUNDLE_PATH="$MERGED_SEED_TMP"
+elif [ "$REMOTE_BUNDLE_EXISTS" -eq 1 ]; then
+  SEED_BUNDLE_PATH="$REMOTE_BUNDLE_TMP"
+elif [ "$LOCAL_BUNDLE_VALID" -eq 1 ]; then
   SEED_BUNDLE_PATH="$LOCAL_BUNDLE_PATH"
 fi
 
@@ -1206,6 +1295,8 @@ else
   run_sftp "$BATCH" || die 5 "sftp upload failed for $RPATH"
   rm -f "$BATCH"; BATCH=''
 fi
+
+release_history_lock
 
 # Install local archive copies after remote upload succeeds.
 mv -f "$LOCAL_INDEX_TMP" "$LOCAL_INDEX_PATH" \

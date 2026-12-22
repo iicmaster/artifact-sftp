@@ -248,9 +248,13 @@ class S3Client:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.status, _bounded_read(resp, max_bytes=max_bytes), resp.headers
+                # HEAD has no response body; its Content-Length advertises the object size
+                # (up to 10 MiB for bundles), so applying the 5 MiB HTML body limit would reject it.
+                body_bytes = b"" if method == "HEAD" else _bounded_read(resp, max_bytes=max_bytes)
+                return resp.status, body_bytes, resp.headers
         except urllib.error.HTTPError as e:
-            return e.code, _bounded_read(e, max_bytes=max_bytes), e.headers
+            body_bytes = b"" if method == "HEAD" else _bounded_read(e, max_bytes=max_bytes)
+            return e.code, body_bytes, e.headers
         except Exception as e:
             _fail(f"S3 request failed ({method} {path}): {e}")
 

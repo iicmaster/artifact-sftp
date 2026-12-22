@@ -21,7 +21,7 @@ are not a command surface.
 
 1. Before the first real publish in a session, call `artifact_sftp_status` with
    `verify_connection: true`. It first checks local prerequisites, then performs a bounded,
-   no-write SFTP preflight using the owner-managed configuration.
+   no-write preflight against the configured storage backend (SFTP or S3/R2) using the owner-managed configuration.
 2. If it reports `ready: false`, call `artifact_sftp_setup` with the same
    `verify_connection: true` to obtain the structured boundary, preserve only its safe
    diagnostics, point the environment owner to [docs/setup.md](../../docs/setup.md), and stop.
@@ -64,7 +64,7 @@ are not a command surface.
      public-sharing approval in the turn, plus `confirm_public: true`. The default visibility
      stays `private`.
 6. **Post-Publish Turn Completion (No Redundant Verification):**
-   - On success, `artifact_sftp_publish` has already completed all necessary validations (local custody archival, SFTP atomic upload, SHA-256 integrity match, and privacy protection probe). Report the published URL and local read-back reference to the user and complete the turn.
+   - On success, `artifact_sftp_publish` has already completed all necessary validations (local custody archival, atomic remote upload to the configured SFTP or S3/R2 backend, SHA-256 integrity match, and privacy protection probe). Report the published URL and local read-back reference to the user and complete the turn.
    - Do NOT perform redundant post-publish verification (do NOT call `artifact_sftp_read`, and do NOT fetch or browse the URL).
 
 ## No redundant post-publish verification

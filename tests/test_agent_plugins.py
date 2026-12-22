@@ -240,6 +240,7 @@ def check_mcp_only_agent_routing() -> None:
         ROOT / "docs/setup.md",
         ROOT / "docs/plans/r2-provisioning-runbook.md",
         *sorted((ROOT / "skills").glob("*/SKILL.md")),
+        *sorted((ROOT / "skills").glob("*/references/*.md")),
     ]
     for doc_path in checked_docs:
         doc_text = doc_path.read_text(encoding="utf-8")

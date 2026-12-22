@@ -193,6 +193,7 @@ def _discover_targets(
     namespace_filter: str | None,
     visibility_filter: str | None,
     slug_filter: str | None,
+    include_remote: bool = False,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     docs = project / "docs"
     artifacts_root = docs / "artifacts"
@@ -237,7 +238,11 @@ def _discover_targets(
                     if match and match.group(1) == slug:
                         snaps.append((int(match.group(2)), match.group(3), child))
                 snaps.sort(key=lambda item: (item[0], item[1]))
-                if snaps:
+                has_local_state = (
+                    ((slug_dir / "history.bundle").is_file() and not (slug_dir / "history.bundle").is_symlink())
+                    or ((slug_dir / "index.html").is_file() and not (slug_dir / "index.html").is_symlink())
+                )
+                if snaps or (include_remote and has_local_state):
                     candidates.append({
                         "namespace": ns,
                         "visibility": vis,
@@ -263,6 +268,7 @@ class _RemoteTransport:
         self.cfg = cfg
         self.driver = cfg.get("STORAGE_DRIVER") or "sftp"
         self.profile_v2 = cfg.get("PROFILE_VERSION") == "2"
+        self.public_base_url = cfg.get("PUBLIC_BASE_URL", "").rstrip("/")
         self.remote_dir = cfg.get("REMOTE_DIR", "").rstrip("/")
         self.use_py = self.driver == "sftp" and bool(cfg.get("SFTP_PASS"))
         self.cleanup_files = cleanup_files
@@ -470,6 +476,79 @@ class _RemoteTransport:
         self._sftp_batch(f'-rm "{bak_remote}"\n', timeout=30)
         return 0, ""
 
+    def probe_history_preflight(self, ns: str, vis: str, slug: str) -> tuple[bool, str, str]:
+        """Prove /_history/ is blocked or Access-gated before uploading private bundle bytes."""
+        if vis != "private":
+            return True, "", ""
+        if not self.public_base_url:
+            return False, "history_preflight_inconclusive", "PUBLIC_BASE_URL missing for private history preflight"
+        url = f"{self.public_base_url}/_history/{ns}/{vis}/{slug}.bundle?cb={os.getpid()}"
+        fd, hdr_path = tempfile.mkstemp(prefix=".mig-hdr-")
+        os.close(fd)
+        try:
+            res = _run(
+                ["curl", "-q", "-sS", "-o", os.devnull, "-D", hdr_path, "-w", "%{http_code}", "--max-time", "20", url],
+                timeout=25,
+            )
+            status = res.stdout.strip()
+            headers_txt = Path(hdr_path).read_text(encoding="utf-8", errors="replace")
+        finally:
+            Path(hdr_path).unlink(missing_ok=True)
+        if status in ("401", "403"):
+            return True, "", ""
+        if status in ("301", "302", "303", "307", "308"):
+            if re.search(r"^location:.*(cloudflareaccess\.com|/cdn-cgi/access/)", headers_txt, flags=re.IGNORECASE | re.MULTILINE):
+                return True, "", ""
+        if status == "200":
+            return (
+                False,
+                "history_exposed",
+                "CRITICAL_SECURITY_FAILURE: /_history/ is anonymously readable (HTTP 200) — block /_history/* before migrating",
+            )
+        return (
+            False,
+            "history_preflight_inconclusive",
+            f"could not prove /_history/{ns}/{vis}/ is blocked or Access-gated (HTTP {status or 'none'}, curl exit {res.returncode})",
+        )
+
+    def acquire_lock(self, ns: str, vis: str, slug: str) -> tuple[bool, str, str]:
+        if self.driver == "s3":
+            return True, "", ""
+        lock_dir = f"{os.path.dirname(self.history_key(ns, vis, slug))}/{slug}.lock"
+        nonce = f"{os.getpid()}.{secrets.token_hex(6)}"
+        if self.use_py:
+            res = _run([_py_exec(), str(SFTP_HELPER), "acquire_lock", lock_dir, nonce], timeout=30)
+            if res.returncode == 0:
+                return True, nonce, ""
+            return False, "", res.stderr.strip() or f"concurrent lock held on {lock_dir}"
+        parent = os.path.dirname(lock_dir)
+        batch = (
+            f'-mkdir {self.remote_dir}/_history\n'
+            f'-mkdir {self.remote_dir}/_history/{ns}\n'
+            f'-mkdir {parent}\n'
+            f'mkdir "{lock_dir}"\n'
+        )
+        res = self._sftp_batch(batch, timeout=30)
+        if res.returncode != 0:
+            return False, "", res.stderr.strip() or f"concurrent lock held on {lock_dir}"
+        fd, nonce_file = tempfile.mkstemp(prefix=".mig-nonce-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(nonce + "\n")
+            self._sftp_batch(f'put "{nonce_file}" "{lock_dir}/nonce"\n', timeout=30)
+        finally:
+            Path(nonce_file).unlink(missing_ok=True)
+        return True, nonce, ""
+
+    def release_lock(self, ns: str, vis: str, slug: str, nonce: str) -> None:
+        if self.driver == "s3" or not nonce:
+            return
+        lock_dir = f"{os.path.dirname(self.history_key(ns, vis, slug))}/{slug}.lock"
+        if self.use_py:
+            _run([_py_exec(), str(SFTP_HELPER), "release_lock", lock_dir, nonce], timeout=30)
+            return
+        self._sftp_batch(f'-rm "{lock_dir}/nonce"\n-rmdir "{lock_dir}"\n', timeout=30)
+
     def delete_snapshot(self, ns: str, vis: str, slug: str, filename: str) -> tuple[bool, str]:
         match = SNAPSHOT_RE.fullmatch(filename)
         if not match or match.group(1) != slug:
@@ -524,6 +603,11 @@ def _migrate_one(
             ok_ls, rem_snaps, _ = transport.list_remote_snapshots(ns, vis, slug)
             if ok_ls:
                 remote_count = len(rem_snaps)
+        if not local_snaps and (remote_count in (None, 0)) and not local_bundle_exists:
+            return {
+                "namespace": ns, "visibility": vis, "slug": slug,
+                "status": "skipped", "reason": "no_legacy_snapshots",
+            }
         versions = sorted(seen_dry.keys())
         return {
             "namespace": ns,
@@ -536,9 +620,27 @@ def _migrate_one(
             "bytes_before_local": bytes_before_local,
             "bytes_after_local": None,
             "bytes_saved_local": None,
+            "note": "dry-run checks local snapshot conflicts only; remote snapshot/bundle conflicts are verified on apply",
         }
 
-    with tempfile.TemporaryDirectory(prefix="mig-work-") as work_str:
+    lock_nonce = ""
+    if transport is not None:
+        if vis == "private":
+            ok_pre, pre_code, pre_err = transport.probe_history_preflight(ns, vis, slug)
+            if not ok_pre:
+                return {
+                    "namespace": ns, "visibility": vis, "slug": slug,
+                    "status": "failed", "error_code": pre_code, "error": pre_err,
+                }
+        ok_lk, lock_nonce, lk_err = transport.acquire_lock(ns, vis, slug)
+        if not ok_lk:
+            return {
+                "namespace": ns, "visibility": vis, "slug": slug,
+                "status": "failed", "error_code": "bundle_conflict", "error": lk_err,
+            }
+
+    try:
+      with tempfile.TemporaryDirectory(prefix="mig-work-") as work_str:
         work = Path(work_str)
         etag_cond = "*"
         remote_bundle_present = False
@@ -560,6 +662,12 @@ def _migrate_one(
                 return {"namespace": ns, "visibility": vis, "slug": slug, "status": "failed", "error_code": "remote_operation_failed", "error": ls_err}
         if local_bundle_exists:
             seed_bundles.append(local_bundle)
+
+        if not local_snaps and not remote_snaps and not (local_bundle_exists and transport is not None and not remote_bundle_present):
+            return {
+                "namespace": ns, "visibility": vis, "slug": slug,
+                "status": "skipped", "reason": "no_legacy_snapshots",
+            }
 
         # Map version -> (ts, Path, sha256) starting from local snapshots; fail closed on divergent duplicates.
         entries_by_ver: dict[int, tuple[str, Path, str]] = {}
@@ -607,8 +715,8 @@ def _migrate_one(
         # Check local index.html: if bytes differ from highest snapshot and all existing bundle HEADs, append as v(max+1).
         if index_file.is_file() and not index_file.is_symlink():
             idx_hash = _sha256_file(index_file)
-            max_ver = max(entries_by_ver.keys())
-            snap_top_hash = entries_by_ver[max_ver][2]
+            max_ver = max(entries_by_ver.keys(), default=0)
+            snap_top_hash = entries_by_ver[max_ver][2] if max_ver in entries_by_ver else ""
             head_hashes: set[str] = set()
             for sb in seed_bundles:
                 info = _inspect_bundle_head(sb)
@@ -616,7 +724,7 @@ def _migrate_one(
                     max_ver = max(max_ver, info[0])
                     if info[1]:
                         head_hashes.add(info[1])
-            if idx_hash != snap_top_hash and idx_hash not in head_hashes:
+            if (entries_by_ver or seed_bundles) and idx_hash != snap_top_hash and idx_hash not in head_hashes:
                 entries_by_ver[max_ver + 1] = (_utc_ts_from_mtime(index_file), index_file, idx_hash)
 
         manifest = [
@@ -703,6 +811,9 @@ def _migrate_one(
             "bytes_after_local": bundle_size,
             "bytes_saved_local": bytes_before_local - bundle_size,
         }
+    finally:
+        if transport is not None and lock_nonce:
+            transport.release_lock(ns, vis, slug, lock_nonce)
 
 
 def main() -> None:
@@ -732,6 +843,7 @@ def main() -> None:
         namespace_filter=ns_filter,
         visibility_filter=args.visibility,
         slug_filter=args.slug,
+        include_remote=not bool(args.local_only),
     )
 
     if not candidates:
@@ -774,6 +886,7 @@ def main() -> None:
         results: list[dict[str, object]] = list(skipped)
         migrated_count = 0
         failed_count = 0
+        skipped_count = len(skipped)
         for target in candidates:
             item = _migrate_one(target, transport=transport, dry_run=bool(args.dry_run))
             results.append(item)
@@ -781,6 +894,8 @@ def main() -> None:
                 migrated_count += 1
             elif item["status"] == "failed":
                 failed_count += 1
+            elif item["status"] == "skipped":
+                skipped_count += 1
 
         overall_status = (
             "dry_run" if args.dry_run and failed_count == 0
@@ -794,7 +909,7 @@ def main() -> None:
             "include_remote": not bool(args.local_only),
             "migrated_count": migrated_count,
             "failed_count": failed_count,
-            "skipped_count": len(skipped),
+            "skipped_count": skipped_count,
             "items": results,
         }, exit_code)
     finally:

@@ -433,7 +433,7 @@ def _build_bundle_with_helper(
     hb_mod: Any,
     manifest_path: Path,
     out_bundle: Path,
-    seed_bundle: Path | None,
+    seed_bundles: list[Path],
 ) -> dict[str, Any]:
     buf = io.StringIO()
     err_buf = io.StringIO()
@@ -442,7 +442,7 @@ def _build_bundle_with_helper(
             hb_mod.op_import_series(
                 str(manifest_path),
                 str(out_bundle),
-                str(seed_bundle) if seed_bundle is not None else None,
+                [str(p) for p in seed_bundles] if seed_bundles else None,
             )
     except SystemExit as exc:
         raise RuntimeError(err_buf.getvalue().strip() or f"history_bundle exited {exc.code}") from exc
@@ -615,17 +615,27 @@ def _migrate_slug(
             else:
                 entries_by_ver[ver] = (ts, snap_local, s_digest)
 
+        # Merge existing R2 target bundle on --overwrite so target-only history is never dropped.
+        seed_bundles: list[Path] = []
+        if seed_bundle is not None:
+            seed_bundles.append(seed_bundle)
+        if target_bundle_bytes is not None:
+            target_bundle_local = work / "target.bundle"
+            target_bundle_local.write_bytes(target_bundle_bytes)
+            seed_bundles.append(target_bundle_local)
+
         # Ensure live index.html is represented in the bundle history.
         idx_hash = _sha256_bytes(index_bytes)
         max_ver = max(entries_by_ver.keys(), default=0)
         snap_top_hash = entries_by_ver[max_ver][2] if max_ver in entries_by_ver else ""
-        head_hash = ""
-        if seed_bundle is not None:
-            head_info = _inspect_bundle_head(hb_mod, seed_bundle)
+        head_hashes: set[str] = set()
+        for sb in seed_bundles:
+            head_info = _inspect_bundle_head(hb_mod, sb)
             if head_info is not None:
                 max_ver = max(max_ver, head_info[0])
-                head_hash = head_info[1]
-        if max_ver == 0 or (idx_hash != snap_top_hash and (not head_hash or idx_hash != head_hash)):
+                if head_info[1]:
+                    head_hashes.add(head_info[1])
+        if max_ver == 0 or (idx_hash != snap_top_hash and idx_hash not in head_hashes):
             entries_by_ver[max_ver + 1] = (_utc_ts_from_epoch(idx_mtime), index_local, idx_hash)
 
         manifest = [
@@ -636,7 +646,18 @@ def _migrate_slug(
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
         out_bundle = work / "history.bundle"
-        summary = _build_bundle_with_helper(hb_mod, manifest_path, out_bundle, seed_bundle)
+        try:
+            summary = _build_bundle_with_helper(hb_mod, manifest_path, out_bundle, seed_bundles)
+        except RuntimeError as exc:
+            err_msg = str(exc)
+            err_code = "version_conflict" if "conflicting " in err_msg.lower() else "bundle_build_failed"
+            return {
+                "source": f"{src_ns}/{vis}/{slug}",
+                "target": f"{dst_ns}/{vis}/{slug}",
+                "status": "failed",
+                "error_code": err_code,
+                "error": err_msg,
+            }
         bundle_bytes = out_bundle.read_bytes()
         if len(bundle_bytes) > MAX_BUNDLE_BYTES:
             return {

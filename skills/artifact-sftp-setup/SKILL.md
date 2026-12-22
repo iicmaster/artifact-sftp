@@ -19,7 +19,8 @@ an agent can call this skill.
 1. On a fresh machine or before the first real publish in a session, call
    `artifact_sftp_status` with `verify_connection: true`.
 2. If `ready: true`, report only the safe readiness fields and continue with the requested MCP
-   operation. This proves the local prerequisites and a bounded, no-write SFTP preflight;
+   operation. This proves the local prerequisites and a bounded, no-write preflight against the
+   configured storage backend (SFTP or S3/R2);
    it does not publish, change configuration, create an artifact archive, or change remote
    state. The implementation may create and remove secure temporary files while authenticating.
 3. If `local_ready: false` (fresh machine or missing configuration), call
@@ -30,14 +31,14 @@ an agent can call this skill.
    - Do NOT execute bundled setup scripts, shell wizards, or credentialed commands.
    - Do NOT ask for, receive, or relay passwords, Cloudflare tokens, private keys, or secrets in chat.
 4. If `local_ready: true` but `ready: false`, the stored configuration exists but the requested
-   no-write SFTP preflight failed. Call `artifact_sftp_setup` with
-   `verify_connection: true`, preserve only its safe error code, and stop.
+   no-write preflight against the configured storage backend (SFTP or S3/R2) failed. Call
+   `artifact_sftp_setup` with `verify_connection: true`, preserve only its safe error code, and stop.
 5. If either MCP tool is unavailable, report `artifact_sftp MCP is not available` and stop.
 
 Without `verify_connection`, `ready: true` means only that local owner-side configuration and
 checked dependencies pass. With it, `remote_connection.status: "verified"` additionally proves
-the bounded SFTP preflight. Neither result proves HTTP availability, private-edge protection,
-remote byte identity, rendering, or publication approval.
+the bounded preflight against the configured storage backend (SFTP or S3/R2). Neither result proves
+HTTP availability, private-edge protection, remote byte identity, rendering, or publication approval.
 
 If `ready: false`, preserve only the safe, redacted diagnostics. `config`/`known_hosts` paths or
 contents and secret values are not agent data. The owner should use [the fresh-machine setup
@@ -46,8 +47,9 @@ reported remote preflight code; an agent must not ask for the host, user, passwo
 host-key material, Cloudflare token, or config contents in chat.
 
 Never include passwords, Cloudflare secrets, private keys, host-key material, or config contents
-in an MCP call, a chat response, a log, or a file. Structure and templates are automated;
-secret values are strictly entered by the user.
+in an MCP call, a chat response, a log, or a file. Provisioning and configuration files are
+strictly owner-managed outside the AI-agent workflow; agents only inspect readiness and report
+the safe MCP boundary.
 
 ## SFTP → Cloudflare R2 migration (owner-only)
 
@@ -63,4 +65,4 @@ uv run python tools/migrate_sftp_to_r2.py \
   --dry-run
 ```
 
-- For compacting legacy duplicate `--<version>--<timestamp>.html` snapshots into Git `history.bundle` *on the active backend*, use the MCP tool `artifact_sftp_migrate` (`dry_run: true` first, then `confirm: true`).
+- For compacting legacy duplicate `--<version>--<timestamp>.html` snapshots into Git `history.bundle` *on the active backend*, use the MCP tool `artifact_sftp_migrate` (`dry_run: true` first, then `confirm: true`; plus `confirm_public: true` when migrating public artifacts remotely).

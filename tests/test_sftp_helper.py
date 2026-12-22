@@ -342,6 +342,65 @@ class HelperContractTests(unittest.TestCase):
         self.assert_exit(["upload_file", __file__, "/_history/../evil.bundle"], 2)
         self.assert_exit(["delete_file", "/_history/dir/"], 2)
 
+    def test_acquire_and_release_lock_enforce_exclusivity_and_nonce(self):
+        lockdir = "/_history/tool/private/slug.lock"
+        dirs = {""}
+        files = {}
+        self.sftp.stat_map = {"": object()}
+
+        def _stat(p):
+            if p in dirs or p in files:
+                return object()
+            raise IOError(errno.ENOENT, "No such file or directory")
+
+        def _mkdir(p):
+            if p in dirs:
+                raise IOError(errno.EEXIST, "exists")
+            dirs.add(p)
+
+        def _putfo(flo, p):
+            files[p] = flo.read()
+
+        def _getfo(p, flo):
+            if p not in files:
+                raise IOError(errno.ENOENT, "missing")
+            flo.write(files[p])
+
+        def _remove(p):
+            files.pop(p, None)
+
+        def _rmdir(p):
+            if p not in dirs:
+                raise IOError(errno.ENOENT, "missing")
+            dirs.remove(p)
+
+        self.sftp.stat = _stat
+        self.sftp.mkdir = _mkdir
+        self.sftp.putfo = _putfo
+        self.sftp.getfo = _getfo
+        self.sftp.remove = _remove
+        self.sftp.rmdir = _rmdir
+
+        # First acquire succeeds
+        self.run_op(["acquire_lock", lockdir, "nonce-A"])
+        self.assertIn(lockdir, dirs)
+        self.assertEqual(files[lockdir + "/nonce"], b"nonce-A\n")
+
+        # Second acquire conflicts (exit 5)
+        self.assert_exit(["acquire_lock", lockdir, "nonce-B"], 5)
+
+        # Release with wrong nonce leaves lock intact
+        self.run_op(["release_lock", lockdir, "nonce-B"])
+        self.assertIn(lockdir, dirs)
+
+        # Release with matching nonce cleans up lock and nonce
+        self.run_op(["release_lock", lockdir, "nonce-A"])
+        self.assertNotIn(lockdir, dirs)
+        self.assertNotIn(lockdir + "/nonce", files)
+
+        # Re-releasing missing lock is idempotent
+        self.run_op(["release_lock", lockdir, "nonce-A"])
+
     def test_get_rejects_oversized_remote_bundle_before_transfer(self):
         self.sftp.stat_map = {
             "/_history/tool/private/huge.bundle": types.SimpleNamespace(st_size=self.helper.MAX_BUNDLE_BYTES + 1)

@@ -687,6 +687,18 @@ class S3HelperTests(unittest.TestCase):
                 s3_helper.main()
             self.assertEqual(out.getvalue().strip(), 'etag:"abc"')
 
+    def test_head_object_etag_allows_bundle_over_5mib(self) -> None:
+        class _BigHeadResp:
+            status = 200
+            headers = {"ETag": '"big-7mb"', "Content-Length": str(7 * 1024 * 1024)}
+            def read(self, *a): raise AssertionError("HEAD must not read body")
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        client = s3_helper.S3Client(CONFIG)
+        with unittest.mock.patch.object(urllib.request, "urlopen", return_value=_BigHeadResp()):
+            self.assertEqual(client.head_object_etag("_history/c/private/big.bundle"), '"big-7mb"')
+
 
 if __name__ == "__main__":
     unittest.main()

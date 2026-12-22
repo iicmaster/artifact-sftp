@@ -196,6 +196,23 @@ class MigrateHistoryTests(unittest.TestCase):
 
             mock_bin = root / "mock-bin"
             mock_bin.mkdir()
+            curl_mock = mock_bin / "curl"
+            curl_code_file = root / "curl.code"
+            curl_code_file.write_text("403", encoding="utf-8")
+            curl_mock.write_text(
+                f"""#!/usr/bin/env bash
+hdr='' prev=''
+for a in "$@"; do
+  [ "$prev" = "-D" ] && hdr=$a
+  prev=$a
+done
+code="$(cat "{curl_code_file}")"
+[ -n "$hdr" ] && printf 'HTTP/2 %s\\r\\n' "$code" > "$hdr"
+printf '%s' "$code"
+""",
+                encoding="utf-8",
+            )
+            curl_mock.chmod(0o755)
             log_file = root / "s3.log"
             log_file.write_text("", encoding="utf-8")
             put_rc_file = root / "put.rc"
@@ -238,6 +255,30 @@ esac
             )
             wrapper.chmod(0o755)
             path_env = f"{mock_bin}:{os.environ['PATH']}"
+
+            # 0. Private /_history preflight blocks HTTP 404 and HTTP 200 before any upload/delete
+            curl_code_file.write_text("404", encoding="utf-8")
+            res_p404 = _run_migrate(
+                "--project-path", str(project),
+                home=home, path_override=path_env,
+                extra_env={"ARTIFACT_SFTP_PYTHON": str(wrapper)},
+            )
+            self.assertEqual(res_p404.returncode, 5)
+            self.assertEqual(json.loads(res_p404.stdout)["items"][0]["error_code"], "history_preflight_inconclusive")
+            self.assertNotIn("put_bundle", log_file.read_text(encoding="utf-8"))
+
+            curl_code_file.write_text("200", encoding="utf-8")
+            res_p200 = _run_migrate(
+                "--project-path", str(project),
+                home=home, path_override=path_env,
+                extra_env={"ARTIFACT_SFTP_PYTHON": str(wrapper)},
+            )
+            self.assertEqual(res_p200.returncode, 5)
+            self.assertEqual(json.loads(res_p200.stdout)["items"][0]["error_code"], "history_exposed")
+            self.assertNotIn("put_bundle", log_file.read_text(encoding="utf-8"))
+
+            curl_code_file.write_text("403", encoding="utf-8")
+            log_file.write_text("", encoding="utf-8")
 
             # 1. Conflict on put_bundle -> aborts with zero local or remote deletes
             put_rc_file.write_text("5", encoding="utf-8")
@@ -336,12 +377,19 @@ esac
             cfg.parent.mkdir(parents=True)
             cfg.write_text(
                 "STORAGE_DRIVER=s3\nS3_ENDPOINT=https://s3.invalid\nS3_BUCKET=b\n"
-                "S3_ACCESS_KEY_ID=k\nS3_SECRET_ACCESS_KEY=v\nDEFAULT_TOOL=codex\n",
+                "S3_ACCESS_KEY_ID=k\nS3_SECRET_ACCESS_KEY=v\nPUBLIC_BASE_URL=https://example.invalid\nDEFAULT_TOOL=codex\n",
                 encoding="utf-8",
             )
             cfg.chmod(0o600)
             mock_bin = root / "bin"
             mock_bin.mkdir()
+            curl_mock = mock_bin / "curl"
+            curl_mock.write_text(
+                '#!/usr/bin/env bash\nhdr="" prev=""\nfor a in "$@"; do [ "$prev" = "-D" ] && hdr=$a; prev=$a; done\n'
+                '[ -n "$hdr" ] && printf "HTTP/2 403\\r\\n" > "$hdr"\nprintf "403"\n',
+                encoding="utf-8",
+            )
+            curl_mock.chmod(0o755)
             rem_mode = root / "mode.txt"
             wrapper = mock_bin / "pywrap"
             wrapper.write_text(
@@ -423,6 +471,78 @@ esac
             self.assertEqual(json.loads(res_bdiv.stdout)["items"][0]["error_code"], "version_conflict")
             self.assertEqual((slug_div / "history.bundle").read_bytes(), before_local_bundle)
             self.assertTrue((slug_div / "div-doc--3--20260803T000000Z.html").is_file())
+
+    def test_remote_migration_discovers_slug_after_local_only_compaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            slug_dir = _make_legacy_slug(
+                project, "codex", "private", "after-local",
+                {1: ("20260801T000000Z", "<html>v1</html>")},
+                index_html="<html>v1</html>",
+            )
+            # Step 1: local-only migration deletes local legacy snapshots
+            res_loc = _run_migrate("--project-path", str(project), "--local-only")
+            self.assertEqual(res_loc.returncode, 0, res_loc.stdout + res_loc.stderr)
+            self.assertEqual(list(slug_dir.glob("after-local--*.html")), [])
+            self.assertTrue((slug_dir / "history.bundle").is_file())
+
+            # Step 2: remote migration STILL discovers slug and compacts remote legacy snapshots
+            home = root / "home"
+            cfg = home / ".config/artifact-sftp/config"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(
+                "STORAGE_DRIVER=s3\nS3_ENDPOINT=https://s3.invalid\nS3_BUCKET=b\n"
+                "S3_ACCESS_KEY_ID=k\nS3_SECRET_ACCESS_KEY=v\nPUBLIC_BASE_URL=https://example.invalid\nDEFAULT_TOOL=codex\n",
+                encoding="utf-8",
+            )
+            cfg.chmod(0o600)
+            mock_bin = root / "bin"
+            mock_bin.mkdir()
+            curl_mock = mock_bin / "curl"
+            curl_mock.write_text(
+                '#!/usr/bin/env bash\nhdr="" prev=""\nfor a in "$@"; do [ "$prev" = "-D" ] && hdr=$a; prev=$a; done\n'
+                '[ -n "$hdr" ] && printf "HTTP/2 403\\r\\n" > "$hdr"\nprintf "403"\n',
+                encoding="utf-8",
+            )
+            curl_mock.chmod(0o755)
+            log_file = root / "ops.log"
+            log_file.write_text("", encoding="utf-8")
+            rem_v1 = root / "rem-v1.html"
+            rem_v1.write_text("<html>v1</html>", encoding="utf-8")
+            wrapper = mock_bin / "pywrap"
+            wrapper.write_text(
+                f"""#!/usr/bin/env bash
+case "$1" in
+  */s3_helper.py)
+    op="$2"
+    echo "$op $3" >> "{log_file}"
+    case "$op" in
+      get_bundle) exit 1 ;;
+      versions) printf 'after-local--1--20260801T000000Z.html\\nindex.html\\n'; exit 0 ;;
+      get) cp "{rem_v1}" "$4"; exit 0 ;;
+      put_bundle|delete_key) exit 0 ;;
+    esac
+    exit 0
+    ;;
+  *) exec "{sys.executable}" "$@" ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+            res_rem = _run_migrate(
+                "--project-path", str(project),
+                home=home, path_override=f"{mock_bin}:{os.environ['PATH']}",
+                extra_env={"ARTIFACT_SFTP_PYTHON": str(wrapper)},
+            )
+            self.assertEqual(res_rem.returncode, 0, res_rem.stdout + res_rem.stderr)
+            data = json.loads(res_rem.stdout)
+            self.assertEqual(data["migrated_count"], 1)
+            self.assertEqual(data["items"][0]["legacy_remote_removed"], 1)
+            ops = log_file.read_text(encoding="utf-8")
+            self.assertIn("put_bundle ", ops)
+            self.assertIn("delete_key codex/private/after-local/after-local--1--20260801T000000Z.html", ops)
 
 
 if __name__ == "__main__":

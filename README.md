@@ -271,7 +271,8 @@ Legacy `<slug>--<version>--<timestamp>.html` snapshots also remain readable when
 The URL path encodes the archive path: `https://.../<namespace>/<visibility>/<slug>/` maps to
 `docs/artifacts/<namespace>/<visibility>/<slug>/` (legacy tool names such as `codex`, `openclaw`,
 and `claude` remain valid namespaces). Pass the URL or exact `read-back:` value to the
-MCP tool. Never WebFetch the artifact URL or use SFTP as a read fallback.
+MCP tool. Never WebFetch the artifact URL or use direct/manual SFTP as a read fallback
+(the `artifact_sftp_read` MCP tool handles authenticated Tier 2 remote SFTP/S3 fallback internally).
 
 ## Security model
 

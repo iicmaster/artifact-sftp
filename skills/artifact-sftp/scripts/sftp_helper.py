@@ -6,9 +6,10 @@ so the password never crosses argv or the environment. Host key is verified agai
 the same pinned known_hosts file the OpenSSH path uses.
 
 ops: exists RPATH | upload LOCAL RPATH [VERSIONED_NAME] | upload_file LOCAL RFILE
+      | acquire_lock LOCKDIR NONCE | release_lock LOCKDIR NONCE
       | delete RPATH | delete_file RFILE | list RBASE | versions RPATH | get RFILE LFILE
 Exit: 0 ok | 1 remote path confirmed absent (exists/get only) | 2 usage
-      | 4 refused/failed (messages on stderr) | 10 outside the MCP adapter
+      | 4 refused/failed (messages on stderr) | 5 concurrent lock conflict | 10 outside the MCP adapter
 
 Exit 1 is reserved for a CONFIRMED remote ENOENT — the caller's overwrite guard
 depends on that distinction (same contract as s3_helper.py). Every other failure —
@@ -29,6 +30,7 @@ MAX_BUNDLE_BYTES = 10 * 1024 * 1024  # 10 MiB safety ceiling for history bundles
 
 EXIT_USAGE = 2
 EXIT_FAILED = 4
+EXIT_CONFLICT = 5
 
 
 def require_mcp_call():
@@ -141,7 +143,7 @@ def mkdirs(sftp, path):
 def main():
     require_mcp_call()
     if len(sys.argv) < 3:
-        _fail("usage: sftp_helper.py exists|upload|upload_file|delete|delete_file|list|versions|get ARGS", EXIT_USAGE)
+        _fail("usage: sftp_helper.py exists|upload|upload_file|acquire_lock|release_lock|delete|delete_file|list|versions|get ARGS", EXIT_USAGE)
     op = sys.argv[1]
     cfg = read_cfg()
     t, sftp = connect(cfg)
@@ -260,6 +262,67 @@ def main():
                     with contextlib.suppress(Exception):
                         sftp.remove(tmp)
                 raise
+        elif op == "acquire_lock":
+            if len(sys.argv) < 4:
+                _fail("usage: sftp_helper.py acquire_lock LOCKDIR NONCE", EXIT_USAGE)
+            lockdir, nonce = sys.argv[2], sys.argv[3]
+            if not lockdir or lockdir.endswith("/") or ".." in lockdir.split("/"):
+                _fail(f"invalid lock path: {lockdir!r}", EXIT_USAGE)
+            if not nonce or "\n" in nonce or "\r" in nonce:
+                _fail("invalid lock nonce", EXIT_USAGE)
+            parent = os.path.dirname(lockdir.rstrip("/"))
+            if parent:
+                mkdirs(sftp, parent)
+            try:
+                sftp.mkdir(lockdir)
+            except (IOError, OSError) as e:
+                try:
+                    sftp.stat(lockdir)
+                except Exception:
+                    raise e
+                _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
+            import io as _io
+            try:
+                sftp.putfo(_io.BytesIO((nonce + "\n").encode("utf-8")), lockdir + "/nonce")
+                with contextlib.suppress(Exception):
+                    sftp.chmod(lockdir + "/nonce", 0o600)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    sftp.remove(lockdir + "/nonce")
+                with contextlib.suppress(Exception):
+                    sftp.rmdir(lockdir)
+                raise
+        elif op == "release_lock":
+            if len(sys.argv) < 4:
+                _fail("usage: sftp_helper.py release_lock LOCKDIR NONCE", EXIT_USAGE)
+            lockdir, nonce = sys.argv[2], sys.argv[3]
+            if not lockdir or lockdir.endswith("/") or ".." in lockdir.split("/"):
+                _fail(f"invalid lock path: {lockdir!r}", EXIT_USAGE)
+            nonce_path = lockdir + "/nonce"
+            try:
+                sftp.stat(lockdir)
+            except Exception as e:
+                if _remote_enoent(e):
+                    return
+                _fail(f"release_lock stat failed for {lockdir!r}: {e!r}")
+            import io as _io
+            held = None
+            try:
+                buf = _io.BytesIO()
+                sftp.getfo(nonce_path, buf)
+                held = buf.getvalue().decode("utf-8", errors="replace").strip()
+            except Exception as e:
+                if not _remote_enoent(e):
+                    _fail(f"release_lock nonce read failed for {lockdir!r}: {e!r}")
+            if held != nonce:
+                return  # Never remove a lock owned by another publisher (or unverified).
+            with contextlib.suppress(Exception):
+                sftp.remove(nonce_path)
+            try:
+                sftp.rmdir(lockdir)
+            except Exception as e:
+                if not _remote_enoent(e):
+                    _fail(f"release_lock rmdir failed for {lockdir!r}: {e!r}")
         elif op == "delete_file":
             rfile = sys.argv[2]
             if not rfile or rfile.endswith("/") or ".." in rfile.split("/"):

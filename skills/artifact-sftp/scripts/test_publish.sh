@@ -63,6 +63,7 @@ if [ -n "$batch" ]; then
   first=$(head -n1 "$batch")
   # absence-evidence probe: tolerant ancestor -mkdir lines + ONE strict final
   # mkdir — keyed on content, because the probe's first line is an ancestor.
+  grep -q '^mkdir ".*\.lock"' "$batch" && exit "${MOCK_LOCK_EXIT:-0}"
   grep -q '^mkdir "' "$batch" && exit "${MOCK_MKDIR_EXIT:-0}"
   case "$first" in
     '-ls "'*) exit "${MOCK_ROOT_LS_EXIT:-0}" ;;  # root liveness probe
@@ -124,9 +125,9 @@ case "$url" in
     if [ "${MOCK_HISTORY_EXPOSED:-0}" = 1 ]; then
       code=200
     else
-      code="${MOCK_HISTORY_HTTP_CODE:-404}"
+      code="${MOCK_HISTORY_HTTP_CODE:-403}"
     fi
-    [ -n "$hdr" ] && printf 'HTTP/2 %s \n' "$code" > "$hdr"
+    [ -n "$hdr" ] && { printf 'HTTP/2 %s \n' "$code" > "$hdr"; [ -n "${MOCK_HISTORY_LOCATION:-}" ] && printf 'location: %s\n' "$MOCK_HISTORY_LOCATION" >> "$hdr"; }
     if [ "$code" = 200 ] && [ -n "$out" ]; then printf 'bundle' > "$out"; fi
     printf '%s' "$code"; exit 0
     ;;
@@ -394,7 +395,7 @@ expect 6 "public verify detects content mismatch"  -- bash "$PUB" --slug ok3 --p
 # --- transport failure fails closed at the bundle sync / version gate (no || true left to swallow it) ---
 export MOCK_SFTP_EXIT=255 MOCK_CURL_BODY="$good"
 expect 5 "transport-dead bundle sync/version gate => exit 5" -- bash "$PUB" --slug ok4 --force "$good"
-grep -qE 'could not download remote history bundle|could not list the existing versions' "$WORK/errout" \
+grep -qE 'could not create .*\.lock|could not download remote history bundle|could not list the existing versions' "$WORK/errout" \
   && echo "PASS transport-dead dies before any upload" \
   || { echo "FAIL: bundle/version-gate message missing"; sed 's/^/  | /' "$WORK/errout"; fails=$((fails+1)); }
 unset MOCK_SFTP_EXIT
@@ -1254,6 +1255,38 @@ else
   echo "FAIL: OpenSSH history upload removed prior bundle before rename"; grep -E '^-rm ".*/_history/.*\.bundle"$' "$MOCK_LOG"; fails=$((fails+1))
 fi
 
+# 4d. Generic non-Access 302 redirect on /_history/* and legacy 404 both refuse with exit 8 before upload
+rm -f "$MOCK_LOG"
+MOCK_HISTORY_HTTP_CODE=302 MOCK_HISTORY_LOCATION='https://example.invalid/login' \
+  expect 8 "private /_history generic 302 (non-Access) refuses" -- bash "$PUB" --slug hist-302 "$good"
+! grep -q '^put ' "$MOCK_LOG" && echo "PASS generic 302 on /_history blocks before upload" || { echo "FAIL: 302 uploaded"; fails=$((fails+1)); }
+rm -f "$MOCK_LOG"
+MOCK_HISTORY_HTTP_CODE=404 expect 8 "legacy private /_history 404 refuses" -- bash "$PUB" --slug hist-404-leg "$good"
+! grep -q '^put ' "$MOCK_LOG" && echo "PASS legacy /_history 404 blocks before upload" || { echo "FAIL: legacy 404 uploaded"; fails=$((fails+1)); }
+
+# 4e. SFTP lock contention aborts with exit 5 before any upload
+rm -f "$MOCK_LOG"
+MOCK_LOCK_EXIT=1 expect 5 "SFTP lock contention aborts before upload" -- bash "$PUB" --slug locked-slug "$good"
+! grep -q '^put ' "$MOCK_LOG" && echo "PASS SFTP lock contention blocks before upload" || { echo "FAIL: lock contention uploaded"; fails=$((fails+1)); }
+
+# 4f. Normal publish merges disjoint local-only (v1) + remote (v2) bundles into v3 (3 commits)
+merge_slug="pub-merge"
+merge_dir="$WORK/project/docs/artifacts/codex/private/$merge_slug"
+mkdir -p "$merge_dir"
+printf '<html>v1-local</html>\n' > "$WORK/m-v1.html"
+printf '<html>v2-remote</html>\n' > "$WORK/m-v2.html"
+ARTIFACT_SFTP_MCP_CALL=1 "$REAL_PY" "$(dirname "$PUB")/history_bundle.py" commit "$WORK/m-v1.html" "$merge_dir/history.bundle" 1 20260801T000000Z >/dev/null
+ARTIFACT_SFTP_MCP_CALL=1 "$REAL_PY" "$(dirname "$PUB")/history_bundle.py" commit "$WORK/m-v2.html" "$WORK/m-remote.bundle" 2 20260802T000000Z >/dev/null
+m_rc=0
+MOCK_REMOTE_BUNDLE="$WORK/m-remote.bundle" MOCK_REMOTE_EXISTS_EXIT=0 MOCK_REMOTE_INDEX="$WORK/project/docs/artifacts/codex/private/ok/index.html" \
+  bash "$PUB" --slug "$merge_slug" --force "$good" >/dev/null 2>"$WORK/merge.err" || m_rc=$?
+m_info=$(ARTIFACT_SFTP_MCP_CALL=1 "$REAL_PY" "$(dirname "$PUB")/history_bundle.py" inspect "$merge_dir/history.bundle" 2>/dev/null || true)
+if [ "$m_rc" -eq 0 ] && printf '%s\n' "$m_info" | grep -q '^version: 3$' && printf '%s\n' "$m_info" | grep -q '^commits: 3$'; then
+  echo "PASS normal publish merges disjoint local + remote bundles (v3, 3 commits)"
+else
+  echo "FAIL: normal publish bundle merge (rc=$m_rc info='$m_info')"; sed 's/^/  | /' "$WORK/merge.err"; fails=$((fails+1))
+fi
+
 # 5. USE_PY=1 (SFTP_PASS) caller paths: get -> upload_file -> upload "-" -> delete_file
 PY_SFTP_BIN="$WORK/py-sftp-bin"
 mkdir -p "$PY_SFTP_BIN"
@@ -1266,6 +1299,8 @@ case "\$1" in
     echo "sftp_helper \$*" >> "\${PY_SFTP_LOG:?}"
     case "\$op" in
       exists) exit 1 ;;
+      acquire_lock) exit "\${PY_LOCK_RC:-0}" ;;
+      release_lock) exit 0 ;;
       get) exit 1 ;;
       versions) exit 0 ;;
       upload_file) exit 0 ;;
@@ -1292,12 +1327,24 @@ PY_SFTP_LOG="$WORK/py-sftp.log"
 : > "$PY_SFTP_LOG"
 py_pub_rc=0
 env PATH="$PY_SFTP_BIN:$PATH" PY_SFTP_LOG="$PY_SFTP_LOG" bash "$PUB" --slug py-slug "$good" >"$WORK/out" 2>"$WORK/py-pub.err" || py_pub_rc=$?
+acq_line=$(grep -n '^sftp_helper .* acquire_lock ' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
+get_line=$(grep -n '^sftp_helper .* get ' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
 uf_line=$(grep -n '^sftp_helper .* upload_file ' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
 up_line=$(grep -n '^sftp_helper .* upload .* -$' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
-if [ "$py_pub_rc" -eq 0 ] && [ -n "$uf_line" ] && [ -n "$up_line" ] && [ "$uf_line" -lt "$up_line" ]; then
-  echo "PASS USE_PY=1 calls upload_file strictly before upload ... -"
+rel_line=$(grep -n '^sftp_helper .* release_lock ' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
+if [ "$py_pub_rc" -eq 0 ] && [ -n "$acq_line" ] && [ -n "$get_line" ] && [ -n "$uf_line" ] && [ -n "$up_line" ] && [ -n "$rel_line" ] \
+   && [ "$acq_line" -lt "$get_line" ] && [ "$get_line" -lt "$uf_line" ] && [ "$uf_line" -lt "$up_line" ] && [ "$up_line" -lt "$rel_line" ]; then
+  echo "PASS USE_PY=1 executes acquire_lock -> get -> upload_file -> upload ... - -> release_lock"
 else
-  echo "FAIL: USE_PY=1 publish (rc=$py_pub_rc uf=$uf_line up=$up_line)"; cat "$PY_SFTP_LOG"; sed 's/^/  | /' "$WORK/py-pub.err"; fails=$((fails+1))
+  echo "FAIL: USE_PY=1 publish (rc=$py_pub_rc acq=$acq_line get=$get_line uf=$uf_line up=$up_line rel=$rel_line)"; cat "$PY_SFTP_LOG"; sed 's/^/  | /' "$WORK/py-pub.err"; fails=$((fails+1))
+fi
+: > "$PY_SFTP_LOG"
+py_lock_rc=0
+env PATH="$PY_SFTP_BIN:$PATH" PY_SFTP_LOG="$PY_SFTP_LOG" PY_LOCK_RC=5 bash "$PUB" --slug py-lock "$good" >/dev/null 2>"$WORK/py-lock.err" || py_lock_rc=$?
+if [ "$py_lock_rc" -eq 5 ] && ! grep -q 'upload_file' "$PY_SFTP_LOG" && ! grep -q 'release_lock' "$PY_SFTP_LOG"; then
+  echo "PASS USE_PY=1 lock contention exits 5 before upload without releasing foreign lock"
+else
+  echo "FAIL: USE_PY=1 lock contention (rc=$py_lock_rc)"; cat "$PY_SFTP_LOG"; sed 's/^/  | /' "$WORK/py-lock.err"; fails=$((fails+1))
 fi
 : > "$PY_SFTP_LOG"
 py_del_rc=0
