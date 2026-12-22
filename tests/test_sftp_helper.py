@@ -342,7 +342,10 @@ class HelperContractTests(unittest.TestCase):
         self.assert_exit(["upload_file", __file__, "/_history/../evil.bundle"], 2)
         self.assert_exit(["delete_file", "/_history/dir/"], 2)
 
-    def test_acquire_and_release_lock_enforce_exclusivity_and_nonce(self):
+    def test_acquire_renew_and_release_lock_enforce_exclusivity_and_fencing(self):
+        import io as _io
+        import time as _time
+
         lockdir = "/_history/tool/private/slug.lock"
         dirs = {""}
         files = {}
@@ -350,13 +353,37 @@ class HelperContractTests(unittest.TestCase):
 
         def _stat(p):
             if p in dirs or p in files:
-                return object()
+                return types.SimpleNamespace(st_size=len(files[p]) if p in files else 0, st_mtime=int(_time.time()))
             raise IOError(errno.ENOENT, "No such file or directory")
 
         def _mkdir(p):
             if p in dirs:
                 raise IOError(errno.EEXIST, "exists")
             dirs.add(p)
+
+        def _listdir(p):
+            if p not in dirs:
+                raise IOError(errno.ENOENT, "missing")
+            prefix = p.rstrip("/") + "/"
+            out = set()
+            for k in list(files) + list(dirs):
+                if k.startswith(prefix):
+                    out.add(k[len(prefix):].split("/", 1)[0])
+            return sorted(out)
+
+        def _rename(src, dst):
+            if src not in dirs and src not in files:
+                raise IOError(errno.ENOENT, "missing")
+            if dst in dirs or dst in files:
+                raise IOError(errno.EEXIST, "exists")
+            if src in dirs:
+                dirs.remove(src)
+                dirs.add(dst)
+                prefix = src.rstrip("/") + "/"
+                for k in [k for k in list(files) if k.startswith(prefix)]:
+                    files[dst.rstrip("/") + "/" + k[len(prefix):]] = files.pop(k)
+            else:
+                files[dst] = files.pop(src)
 
         def _putfo(flo, p):
             files[p] = flo.read()
@@ -366,53 +393,100 @@ class HelperContractTests(unittest.TestCase):
                 raise IOError(errno.ENOENT, "missing")
             flo.write(files[p])
 
+        def _open(p, mode="r"):
+            if mode == "r+" and p not in files:
+                raise IOError(errno.ENOENT, "missing")
+
+            class _Handle:
+                def __enter__(self_h):
+                    return self_h
+
+                def __exit__(self_h, *exc):
+                    return False
+
+                def write(self_h, data):
+                    files[p] = data
+
+            return _Handle()
+
         def _remove(p):
-            files.pop(p, None)
+            if p not in files:
+                raise IOError(errno.ENOENT, "missing")
+            files.pop(p)
 
         def _rmdir(p):
             if p not in dirs:
                 raise IOError(errno.ENOENT, "missing")
+            if _listdir(p):
+                raise IOError(errno.ENOTEMPTY, "directory not empty")
             dirs.remove(p)
 
         self.sftp.stat = _stat
         self.sftp.mkdir = _mkdir
+        self.sftp.listdir = _listdir
+        self.sftp.rename = _rename
         self.sftp.putfo = _putfo
         self.sftp.getfo = _getfo
+        self.sftp.open = _open
         self.sftp.remove = _remove
         self.sftp.rmdir = _rmdir
 
-        # First acquire succeeds
-        self.run_op(["acquire_lock", lockdir, "nonce-A"])
+        # First acquire succeeds via stage + rename
+        out = _io.StringIO()
+        self.run_op(["acquire_lock", lockdir, "tok-A"], stdout=out)
+        t_acq = int(out.getvalue().strip())
         self.assertIn(lockdir, dirs)
-        self.assertEqual(files[lockdir + "/nonce"], b"nonce-A\n")
+        self.assertIn(lockdir + "/owner.tok-A", files)
+        self.assertEqual([d for d in dirs if ".stage." in d], [])
 
-        # Second acquire conflicts (exit 5)
-        self.assert_exit(["acquire_lock", lockdir, "nonce-B"], 5)
+        # Second acquire conflicts (exit 5) and cleans up stage dir
+        self.assert_exit(["acquire_lock", lockdir, "tok-B"], 5)
+        self.assertEqual([d for d in dirs if ".stage." in d], [])
 
-        # Release with wrong nonce leaves lock intact
-        self.run_op(["release_lock", lockdir, "nonce-B"])
+        # Renew succeeds while fresh and returns updated epoch
+        out_r = _io.StringIO()
+        self.run_op(["renew_lock", lockdir, "tok-A", str(t_acq)], stdout=out_r)
+        self.assertGreaterEqual(int(out_r.getvalue().strip()), t_acq)
+
+        # Renew fails closed once local lease age >= 270s
+        self.assert_exit(["renew_lock", lockdir, "tok-A", str(int(_time.time()) - 275)], 5)
+
+        # Wrong-token release leaves lock intact via POSIX ENOTEMPTY
+        self.run_op(["release_lock", lockdir, "tok-B"])
         self.assertIn(lockdir, dirs)
+        self.assertIn(lockdir + "/owner.tok-A", files)
 
-        # Release with matching nonce cleans up lock and nonce
-        self.run_op(["release_lock", lockdir, "nonce-A"])
+        # Matching release cleans up lock + owner; re-release is idempotent
+        self.run_op(["release_lock", lockdir, "tok-A"])
         self.assertNotIn(lockdir, dirs)
-        self.assertNotIn(lockdir + "/nonce", files)
+        self.assertNotIn(lockdir + "/owner.tok-A", files)
+        self.run_op(["release_lock", lockdir, "tok-A"])
 
-        # Re-releasing missing lock is idempotent
-        self.run_op(["release_lock", lockdir, "nonce-A"])
-
-        # Expired lock (>300s) is safely reclaimed via .reclaim serialization
-        import time as _time
+        # Expired owner.* (>300s) is reclaimed cleanly; fresh lock is refused
         old_epoch = int(_time.time()) - 600
         dirs.add(lockdir)
-        files[lockdir + "/nonce"] = f"{old_epoch}:dead-proc\n".encode("utf-8")
-        self.run_op(["acquire_lock", lockdir, f"{int(_time.time())}:new-owner"])
-        self.assertTrue(files[lockdir + "/nonce"].decode("utf-8").endswith(":new-owner\n"))
-        self.assertNotIn(lockdir + ".reclaim", dirs)
+        files[lockdir + "/owner.dead"] = f"{old_epoch:010d}:dead\n".encode("utf-8")
+        self.run_op(["acquire_lock", lockdir, "new-owner"])
+        self.assertIn(lockdir + "/owner.new-owner", files)
+        self.assertNotIn(lockdir + "/owner.dead", files)
+        self.assert_exit(["acquire_lock", lockdir, "impostor"], 5)
 
-        # Fresh lock (<300s) is NOT reclaimed (exit 5)
-        self.assert_exit(["acquire_lock", lockdir, f"{int(_time.time())}:impostor"], 5)
-        self.assertTrue(files[lockdir + "/nonce"].decode("utf-8").endswith(":new-owner\n"))
+        # Renew for lost token does NOT recreate owner file inside new owner's lock
+        self.assert_exit(["renew_lock", lockdir, "tok-A", str(int(_time.time()))], 5)
+        self.assertNotIn(lockdir + "/owner.tok-A", files)
+        self.assertIn(lockdir + "/owner.new-owner", files)
+
+        # Legacy expired nonce file is reclaimed cleanly
+        files.pop(lockdir + "/owner.new-owner")
+        files[lockdir + "/nonce"] = f"{old_epoch}:legacy-proc\n".encode("utf-8")
+        self.run_op(["acquire_lock", lockdir, "after-legacy"])
+        self.assertIn(lockdir + "/owner.after-legacy", files)
+        self.assertNotIn(lockdir + "/nonce", files)
+
+        # Empty abandoned lock dir (crash between rm and rmdir) is reclaimed cleanly
+        files.pop(lockdir + "/owner.after-legacy")
+        self.run_op(["acquire_lock", lockdir, "after-empty"])
+        self.assertIn(lockdir + "/owner.after-empty", files)
 
     def test_get_rejects_oversized_remote_bundle_before_transfer(self):
         self.sftp.stat_map = {

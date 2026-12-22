@@ -53,12 +53,13 @@ class FakeSftpFS:
         self.dirs: set[str] = set()
         self.deleted: list[str] = []
         self.lock_events: list[tuple[str, str]] = []
+        self.on_before_put_bundle: Any = None
 
     def _dir_children(self, rdir: str) -> list[str]:
         prefix = rdir.rstrip("/") + "/"
         children: set[str] = set()
-        found_any = False
-        for k in self.files:
+        found_any = rdir in self.dirs
+        for k in list(self.files) + list(self.dirs):
             if k.startswith(prefix):
                 found_any = True
                 rest = k[len(prefix):]
@@ -68,6 +69,8 @@ class FakeSftpFS:
         return sorted(children)
 
     def listdir(self, rdir: str) -> list[str]:
+        if rdir.endswith("/doc"):
+            self.lock_events.append(("listdir", rdir))
         return self._dir_children(rdir)
 
     def stat(self, rpath: str) -> types.SimpleNamespace:
@@ -81,8 +84,22 @@ class FakeSftpFS:
         if rdir in self.dirs:
             raise IOError(errno.EEXIST, "exists")
         self.dirs.add(rdir)
-        if rdir.endswith(".lock"):
-            self.lock_events.append(("acquire", rdir))
+
+    def rename(self, src: str, dst: str) -> None:
+        if src not in self.dirs and src not in self.files:
+            raise IOError(errno.ENOENT, "No such file or directory")
+        if dst in self.dirs or dst in self.files:
+            raise IOError(errno.EEXIST, "exists")
+        if src in self.dirs:
+            self.dirs.remove(src)
+            self.dirs.add(dst)
+            prefix = src.rstrip("/") + "/"
+            for k in [k for k in list(self.files) if k.startswith(prefix)]:
+                self.files[dst.rstrip("/") + "/" + k[len(prefix):]] = self.files.pop(k)
+            if dst.endswith(".lock"):
+                self.lock_events.append(("acquire", dst))
+        else:
+            self.files[dst] = self.files.pop(src)
 
     def putfo(self, flo: io.BytesIO, rpath: str) -> None:
         self.files[rpath] = flo.read()
@@ -91,6 +108,25 @@ class FakeSftpFS:
         if rpath not in self.files:
             raise IOError(errno.ENOENT, "No such file or directory")
         flo.write(self.files[rpath])
+
+    def open(self, rpath: str, mode: str = "r") -> Any:
+        if mode == "r+" and rpath not in self.files:
+            raise IOError(errno.ENOENT, "No such file or directory")
+        fs = self
+
+        class _Handle:
+            def __enter__(self_h) -> Any:
+                return self_h
+
+            def __exit__(self_h, *exc: Any) -> bool:
+                return False
+
+            def write(self_h, data: bytes) -> None:
+                fs.files[rpath] = data
+                if ".lock/owner." in rpath:
+                    fs.lock_events.append(("renew", rpath.rsplit("/", 1)[0]))
+
+        return _Handle()
 
     def get(self, rpath: str, lpath: str) -> None:
         if rpath not in self.files:
@@ -104,6 +140,10 @@ class FakeSftpFS:
         del self.files[rpath]
 
     def rmdir(self, rdir: str) -> None:
+        if rdir not in self.dirs:
+            raise IOError(errno.ENOENT, "No such file or directory")
+        if self._dir_children(rdir):
+            raise IOError(errno.ENOTEMPTY, "directory not empty")
         self.deleted.append(rdir)
         self.dirs.discard(rdir)
         if rdir.endswith(".lock"):
@@ -238,7 +278,14 @@ class MigrateSftpToR2Tests(unittest.TestCase):
         dst_cfg = _write_cfg(root / "dst.cfg", dst_kv)
         return src_cfg, dst_cfg, src_fixture_val, dst_fixture_val
 
-    def _run_main(self, argv: list[str], fake_sftp: FakeSftpFS, fake_s3: InMemoryS3) -> tuple[int, str, str]:
+    def _run_main(
+        self,
+        argv: list[str],
+        fake_sftp: FakeSftpFS,
+        fake_s3: InMemoryS3,
+        *,
+        patch_preflight: bool = True,
+    ) -> tuple[int, str, str]:
         fake_sftp_mod = types.SimpleNamespace(
             connect=lambda cfg: (FakeTransport(), fake_sftp),
             _remote_enoent=lambda exc: isinstance(exc, OSError) and exc.errno == errno.ENOENT,
@@ -254,9 +301,12 @@ class MigrateSftpToR2Tests(unittest.TestCase):
             return orig_load(name, path)
 
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(mig, "_load_module", side_effect=_loader), \
-             mock.patch.object(mig, "_probe_private_target_preflight", return_value=(True, "", "")), \
-             redirect_stdout(out), redirect_stderr(err):
+        ctx = (
+            mock.patch.object(mig, "_probe_private_target_preflight", return_value=(True, "", ""))
+            if patch_preflight
+            else mock.patch.dict(os.environ, {}, clear=False)
+        )
+        with mock.patch.object(mig, "_load_module", side_effect=_loader), ctx, redirect_stdout(out), redirect_stderr(err):
             rc = mig.main(argv)
         return rc, out.getvalue(), err.getvalue()
 
@@ -483,34 +533,50 @@ class MigrateSftpToR2Tests(unittest.TestCase):
             fs = FakeSftpFS({"/srv/codex/private/doc/index.html": b"<html>v1</html>"})
             s3 = InMemoryS3()
 
-            # 1. Mock curl returning 404 or 200 blocks BEFORE any R2 write
+            # 1. Strict Access redirect parsing matrix
+            self.assertTrue(mig._is_cf_access_redirect("Location: https://team.cloudflareaccess.com/cdn-cgi/access/login\r\n", "https://r2.example/apollo/private/doc/"))
+            self.assertTrue(mig._is_cf_access_redirect("Location: https://r2.example/cdn-cgi/access/login\r\n", "https://r2.example/apollo/private/doc/"))
+            self.assertTrue(mig._is_cf_access_redirect("Location: /cdn-cgi/access/login\r\n", "https://r2.example/apollo/private/doc/"))
+            self.assertFalse(mig._is_cf_access_redirect("Location: https://attacker.example/cdn-cgi/access/login\r\n", "https://r2.example/apollo/private/doc/"))
+            self.assertFalse(mig._is_cf_access_redirect("Location: https://evil.example/?x=team.cloudflareaccess.com\r\n", "https://r2.example/apollo/private/doc/"))
+            self.assertFalse(mig._is_cf_access_redirect("Location: http://team.cloudflareaccess.com/cdn-cgi/access/login\r\n", "https://r2.example/apollo/private/doc/"))
+            self.assertFalse(mig._is_cf_access_redirect("Location: //attacker.example/cdn-cgi/access/login\r\n", "https://r2.example/apollo/private/doc/"))
+
+            # 2. _run_main integration: failed preflight (404 / 200 / spoofed 302) blocks BEFORE R2 writes & deletes
             mock_bin = root / "bin"
             mock_bin.mkdir()
-            code_file = root / "curl.code"
+            resp_file = root / "curl.resp"
             curl_mock = mock_bin / "curl"
             curl_mock.write_text(
                 f'#!/usr/bin/env bash\nhdr="" prev=""\nfor a in "$@"; do [ "$prev" = "-D" ] && hdr=$a; prev=$a; done\n'
-                f'c="$(cat "{code_file}")"\n[ -n "$hdr" ] && printf "HTTP/2 %s\\r\\n" "$c" > "$hdr"\nprintf "%s" "$c"\n',
+                f'IFS="|" read -r c loc < "{resp_file}"\n'
+                f'[ -n "$hdr" ] && {{ printf "HTTP/2 %s\\r\\n" "$c"; [ -n "$loc" ] && printf "Location: %s\\r\\n" "$loc"; }} > "$hdr"\n'
+                f'printf "%s" "$c"\n',
                 encoding="utf-8",
             )
             curl_mock.chmod(0o755)
             with mock.patch.dict(os.environ, {"PATH": f"{mock_bin}:{os.environ['PATH']}"}):
-                code_file.write_text("404", encoding="utf-8")
-                ok404, c404, _ = mig._probe_private_target_preflight("https://r2.example", "apollo", "private", "doc")
-                self.assertFalse(ok404)
-                self.assertEqual(c404, "target_preflight_inconclusive")
-                code_file.write_text("200", encoding="utf-8")
-                ok200, c200, _ = mig._probe_private_target_preflight("https://r2.example", "apollo", "private", "doc")
-                self.assertFalse(ok200)
-                self.assertEqual(c200, "target_exposed")
-                code_file.write_text("403", encoding="utf-8")
-                ok403, _, _ = mig._probe_private_target_preflight("https://r2.example", "apollo", "private", "doc")
-                self.assertTrue(ok403)
+                for payload, expected_code in (
+                    ("404|", "target_preflight_inconclusive"),
+                    ("200|", "target_exposed"),
+                    ("302|https://attacker.example/cdn-cgi/access/login", "target_preflight_inconclusive"),
+                ):
+                    resp_file.write_text(payload, encoding="utf-8")
+                    rc_pre, out_pre, _ = self._run_main([
+                        "--source-config", str(src_cfg),
+                        "--target-config", str(dst_cfg),
+                        "--target-project", "apollo",
+                        "--delete-source", "--json",
+                    ], fs, s3, patch_preflight=False)
+                    self.assertEqual(rc_pre, 5)
+                    self.assertEqual(json.loads(out_pre)["items"][0]["error_code"], expected_code)
+                    self.assertEqual(s3.objects, {})
+                    self.assertIn("/srv/codex/private/doc/index.html", fs.files)
 
-            # 2. Active SFTP source lock aborts migration with source_locked (zero R2 writes, zero SFTP deletes)
+            # 3. Active SFTP source lock aborts migration with source_locked (zero R2 writes, zero SFTP deletes)
             lock_dir = "/srv/_history/codex/private/doc.lock"
             fs.dirs.add(lock_dir)
-            fs.files[lock_dir + "/nonce"] = f"{int(_time.time())}:active-writer\n".encode("utf-8")
+            fs.files[lock_dir + "/owner.active"] = f"{int(_time.time()):010d}:active-writer\n".encode("utf-8")
             rc_lk, out_lk, _ = self._run_main([
                 "--source-config", str(src_cfg),
                 "--target-config", str(dst_cfg),
@@ -522,9 +588,9 @@ class MigrateSftpToR2Tests(unittest.TestCase):
             self.assertEqual(s3.objects, {})
             self.assertIn("/srv/codex/private/doc/index.html", fs.files)
 
-            # 3. After lock clears, migration acquires and releases lock around --delete-source
+            # 4. After lock clears, acquire happens BEFORE authoritative listdir, then renew -> release around --delete-source
             fs.dirs.discard(lock_dir)
-            fs.files.pop(lock_dir + "/nonce", None)
+            fs.files.pop(lock_dir + "/owner.active", None)
             rc_ok, out_ok, err_ok = self._run_main([
                 "--source-config", str(src_cfg),
                 "--target-config", str(dst_cfg),
@@ -532,7 +598,144 @@ class MigrateSftpToR2Tests(unittest.TestCase):
                 "--delete-source", "--json",
             ], fs, s3)
             self.assertEqual(rc_ok, 0, out_ok + err_ok)
-            self.assertEqual(fs.lock_events, [("acquire", lock_dir), ("release", lock_dir)])
+            acq_idx = fs.lock_events.index(("acquire", lock_dir))
+            ls_idx = fs.lock_events.index(("listdir", "/srv/codex/private/doc"))
+            ren_idx = fs.lock_events.index(("renew", lock_dir))
+            rel_idx = fs.lock_events.index(("release", lock_dir))
+            self.assertTrue(acq_idx < ls_idx < ren_idx < rel_idx, fs.lock_events)
+
+            # 5. Clock advancing +301s / stolen lock before --delete-source aborts with source_lock_lost and preserves source + foreign lock
+            fs2 = FakeSftpFS({"/srv/codex/private/doc/index.html": b"<html>v2</html>"})
+            s3_2 = InMemoryS3()
+            orig_pub = s3_2.publish_bundle_and_index
+            fake_clock = [1800000000.0]
+
+            def _steal_after_upload(*args, **kwargs):
+                res = orig_pub(*args, **kwargs)
+                fake_clock[0] += 301.0
+                for k in [k for k in list(fs2.files) if k.startswith(lock_dir + "/")]:
+                    del fs2.files[k]
+                fs2.files[lock_dir + "/owner.new"] = f"{int(fake_clock[0]):010d}:new\n".encode("utf-8")
+                return res
+
+            s3_2.publish_bundle_and_index = _steal_after_upload
+            with mock.patch.object(mig.time, "time", side_effect=lambda: fake_clock[0]):
+                rc_lost, out_lost, _ = self._run_main([
+                    "--source-config", str(src_cfg),
+                    "--target-config", str(dst_cfg),
+                    "--target-project", "apollo",
+                    "--delete-source", "--json",
+                ], fs2, s3_2)
+            self.assertEqual(rc_lost, 5)
+            self.assertEqual(json.loads(out_lost)["items"][0]["error_code"], "source_lock_lost")
+            self.assertIn("/srv/codex/private/doc/index.html", fs2.files)
+            self.assertIn(lock_dir + "/owner.new", fs2.files)
+
+            # 6. Long-running migration (>300s total across snapshots) renews cleanly and succeeds
+            fs3 = FakeSftpFS({
+                "/srv/codex/private/doc/index.html": b"<html>v5</html>",
+                "/srv/codex/private/doc/doc--1--20260801T000000Z.html": b"<html>v1</html>",
+                "/srv/codex/private/doc/doc--2--20260802T000000Z.html": b"<html>v2</html>",
+                "/srv/codex/private/doc/doc--3--20260803T000000Z.html": b"<html>v3</html>",
+                "/srv/codex/private/doc/doc--4--20260804T000000Z.html": b"<html>v4</html>",
+                "/srv/codex/private/doc/doc--5--20260805T000000Z.html": b"<html>v5</html>",
+            })
+            s3_3 = InMemoryS3()
+            long_clock = [1800000000.0]
+            orig_get = fs3.get
+
+            def _slow_get(rpath: str, lpath: str) -> None:
+                long_clock[0] += 70.0
+                orig_get(rpath, lpath)
+
+            fs3.get = _slow_get
+            with mock.patch.object(mig.time, "time", side_effect=lambda: long_clock[0]):
+                rc_long, out_long, err_long = self._run_main([
+                    "--source-config", str(src_cfg),
+                    "--target-config", str(dst_cfg),
+                    "--target-project", "apollo",
+                    "--delete-source", "--json",
+                ], fs3, s3_3)
+            self.assertEqual(rc_long, 0, out_long + err_long)
+            self.assertGreater(long_clock[0] - 1800000000.0, 300.0)
+            self.assertGreaterEqual(sum(1 for ev in fs3.lock_events if ev[0] == "renew"), 4)
+
+    def test_sftp_source_openssh_lock_reclaim_renew_release(self) -> None:
+        import time as _time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock_fs = root / "lock-fs"
+            lock_dir = lock_fs / "srv/_history/codex/private/ssh-doc.lock"
+            lock_dir.mkdir(parents=True)
+            (lock_dir / "owner.stale").write_text(f"{int(_time.time()) - 600:010d}:stale\n", encoding="utf-8")
+            sftp_bin = root / "bin"
+            sftp_bin.mkdir()
+            mock_sftp = sftp_bin / "sftp"
+            mock_sftp.write_text(
+                f"""#!/usr/bin/env python3
+import os, re, shutil, sys
+batch = ""
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "-b" and i + 1 < len(args):
+        batch = args[i + 1]
+root = {str(lock_fs)!r}
+def mp(rp): return os.path.join(root, rp.strip("/"))
+for line in open(batch, encoding="utf-8"):
+    line = line.strip()
+    if not line: continue
+    ign = line.startswith("-")
+    cl = line[1:] if ign else line
+    rc = 0
+    if (m := re.fullmatch(r'mkdir "?([^"]+)"?', cl)):
+        p = mp(m.group(1))
+        try:
+            os.makedirs(p, exist_ok=True) if ign else (os.makedirs(os.path.dirname(p), exist_ok=True), os.mkdir(p))
+        except OSError: rc = 1
+    elif (m := re.fullmatch(r'put "([^"]+)" "([^"]+)"', cl)):
+        dst = mp(m.group(2))
+        if not os.path.isdir(os.path.dirname(dst)): rc = 1
+        else: shutil.copyfile(m.group(1), dst)
+    elif (m := re.fullmatch(r'get "([^"]+)" "([^"]+)"', cl)):
+        src = mp(m.group(1))
+        if not os.path.isfile(src): rc = 1
+        else: shutil.copyfile(src, m.group(2))
+    elif (m := re.fullmatch(r'rename "([^"]+)" "([^"]+)"', cl)):
+        s, d = mp(m.group(1)), mp(m.group(2))
+        if not os.path.exists(s) or os.path.exists(d): rc = 1
+        else: os.rename(s, d)
+    elif (m := re.fullmatch(r'rm "([^"]+)"', cl)):
+        try: os.unlink(mp(m.group(1)))
+        except OSError: rc = 1
+    elif (m := re.fullmatch(r'rmdir "([^"]+)"', cl)):
+        try: os.rmdir(mp(m.group(1)))
+        except OSError: rc = 1
+    elif (m := re.fullmatch(r'ls -1 "([^"]+)"', cl)):
+        raw = m.group(1); p = mp(raw)
+        if os.path.isdir(p):
+            for n in sorted(os.listdir(p)): print(f"{{raw.rstrip('/')}}/{{n}}")
+        elif os.path.isfile(p): print(raw)
+        else: rc = 1
+    if rc != 0 and not ign: sys.exit(rc)
+""",
+                encoding="utf-8",
+            )
+            mock_sftp.chmod(0o755)
+            src = mig._SftpSource.__new__(mig._SftpSource)
+            src.use_py = False
+            src.remote_dir = "/srv"
+            src.dest = "u@h"
+            src.ssh_opts = []
+            with mock.patch.dict(os.environ, {"PATH": f"{sftp_bin}:{os.environ['PATH']}"}):
+                ok, tok, last_rn, err = src.acquire_lock("codex", "private", "ssh-doc")
+                self.assertTrue(ok, err)
+                self.assertFalse((lock_dir / "owner.stale").exists())
+                self.assertTrue((lock_dir / f"owner.{tok}").is_file())
+                ok_r, new_rn, err_r = src.renew_lock("codex", "private", "ssh-doc", tok, last_rn)
+                self.assertTrue(ok_r, err_r)
+                self.assertGreaterEqual(new_rn, last_rn)
+                src.release_lock("codex", "private", "ssh-doc", tok)
+                self.assertFalse(lock_dir.exists())
 
 
 if __name__ == "__main__":

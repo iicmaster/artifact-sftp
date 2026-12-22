@@ -574,6 +574,88 @@ esac
             self.assertEqual(res_noop.returncode, 0, res_noop.stdout + res_noop.stderr)
             self.assertEqual(json.loads(res_noop.stdout)["status"], "nothing_to_migrate")
 
+    def test_spoofed_access_redirect_and_sftp_lock_loss_abort_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            slug_dir = _make_legacy_slug(
+                project, "codex", "private", "lock-loss",
+                {1: ("20260801T000000Z", "<html>v1</html>")},
+                index_html="<html>v1</html>",
+            )
+            home = root / "home"
+            cfg = home / ".config/artifact-sftp/config"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(
+                "SFTP_HOST=example.invalid\nSFTP_USER=u\nSFTP_PASS=offline-pw\n"
+                "REMOTE_DIR=/srv\nPUBLIC_BASE_URL=https://example.invalid\nDEFAULT_TOOL=codex\n",
+                encoding="utf-8",
+            )
+            cfg.chmod(0o600)
+            mock_bin = root / "bin"
+            mock_bin.mkdir()
+            resp_file = root / "curl.resp"
+            curl_mock = mock_bin / "curl"
+            curl_mock.write_text(
+                f'#!/usr/bin/env bash\nhdr="" prev=""\nfor a in "$@"; do [ "$prev" = "-D" ] && hdr=$a; prev=$a; done\n'
+                f'IFS="|" read -r c loc < "{resp_file}"\n'
+                f'[ -n "$hdr" ] && {{ printf "HTTP/2 %s\\r\\n" "$c"; [ -n "$loc" ] && printf "Location: %s\\r\\n" "$loc"; }} > "$hdr"\n'
+                f'printf "%s" "$c"\n',
+                encoding="utf-8",
+            )
+            curl_mock.chmod(0o755)
+            log_file = root / "sftp.log"
+            log_file.write_text("", encoding="utf-8")
+            wrapper = mock_bin / "pywrap"
+            wrapper.write_text(
+                f"""#!/usr/bin/env bash
+case "$1" in
+  */sftp_helper.py)
+    op="$2"
+    echo "$op" >> "{log_file}"
+    case "$op" in
+      acquire_lock) date -u +%s; exit 0 ;;
+      renew_lock) exit 5 ;;
+      get) exit 1 ;;
+      versions) printf 'index.html\\n'; exit 0 ;;
+      release_lock|upload_file|delete_file) exit 0 ;;
+    esac
+    exit 0
+    ;;
+  *) exec "{sys.executable}" "$@" ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+
+            # 1. Spoofed Cloudflare Access redirect host fails preflight before lock/upload
+            resp_file.write_text("302|https://attacker.example/cdn-cgi/access/login", encoding="utf-8")
+            res_spoof = _run_migrate(
+                "--project-path", str(project),
+                home=home, path_override=f"{mock_bin}:{os.environ['PATH']}",
+                extra_env={"ARTIFACT_SFTP_PYTHON": str(wrapper)},
+            )
+            self.assertEqual(res_spoof.returncode, 5)
+            self.assertEqual(json.loads(res_spoof.stdout)["items"][0]["error_code"], "history_preflight_inconclusive")
+            self.assertEqual(log_file.read_text(encoding="utf-8"), "")
+
+            # 2. Lost lock on renew aborts with lock_lost before upload_file or snapshot deletion
+            resp_file.write_text("403|", encoding="utf-8")
+            res_lost = _run_migrate(
+                "--project-path", str(project),
+                home=home, path_override=f"{mock_bin}:{os.environ['PATH']}",
+                extra_env={"ARTIFACT_SFTP_PYTHON": str(wrapper)},
+            )
+            self.assertEqual(res_lost.returncode, 5)
+            self.assertEqual(json.loads(res_lost.stdout)["items"][0]["error_code"], "lock_lost")
+            ops = log_file.read_text(encoding="utf-8")
+            self.assertIn("acquire_lock", ops)
+            self.assertIn("renew_lock", ops)
+            self.assertNotIn("upload_file", ops)
+            self.assertNotIn("delete_file", ops)
+            self.assertTrue((slug_dir / "lock-loss--1--20260801T000000Z.html").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

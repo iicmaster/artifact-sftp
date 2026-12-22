@@ -25,7 +25,8 @@ unset ARTIFACT_SFTP_PYTHON
 
 # Sandbox HOME + mock bins
 export HOME="$WORK/home"
-mkdir -p "$HOME/.config/artifact-sftp" "$WORK/bin" "$WORK/project"
+export MOCK_LOCK_ROOT="$WORK/mock-lock-fs"
+mkdir -p "$HOME/.config/artifact-sftp" "$WORK/bin" "$WORK/project" "$MOCK_LOCK_ROOT"
 cat > "$WORK/bin/sftp" <<'EOF'
 #!/usr/bin/env bash
 # Offline sftp double. Classification is by batch CONTENT, never by exit-code
@@ -39,27 +40,120 @@ batch='' prev=''
 for a in "$@"; do [ "$prev" = "-b" ] && batch=$a; prev=$a; done
 { echo "mock-sftp $*"; [ -n "$batch" ] && cat "$batch"; } >> "${MOCK_LOG:?}"
 [ -n "${MOCK_SFTP_EXIT:-}" ] && exit "$MOCK_SFTP_EXIT"
+# 2. Backend-neutral lock fs mock: when MOCK_LOCK_ROOT is set, execute *.lock*
+# batch operations against a real POSIX directory so rename/EEXIST/rmdir ENOTEMPTY
+# semantics are enforced authentically in offline tests.
 if [ -n "$batch" ]; then
-  # capture the last uploaded HTML body (ignore lock nonce uploads so public verify sees index.html)
+  # capture the last uploaded HTML body (ignore lock owner/nonce uploads so public verify sees index.html)
   src=$(sed -n 's/^put "\([^"]*\)" "\([^"]*\)".*/\1|\2/p' "$batch" | tail -1)
   if [ -n "$src" ]; then
     p_src=${src%%|*}; p_dst=${src#*|}
     case "$p_dst" in
-      *.lock/nonce) [ -n "${MOCK_NONCE_STORE:-}" ] && cp "$p_src" "$MOCK_NONCE_STORE" ;;
+      *.lock*/owner.*|*.lock/nonce) ;;
       *) [ -n "$p_src" ] && cp "$p_src" "${MOCK_LAST_PUT:?}" ;;
     esac
   fi
-  # download batch ("get <remote> <local>"): serve MOCK_REMOTE_BUNDLE, nonce, or MOCK_REMOTE_INDEX
+  if [ -n "${MOCK_LOCK_ROOT:-}" ] && grep -qE '\.lock(/|\.stage\.|"|$)' "$batch"; then
+    python3 - "$batch" "$MOCK_LOCK_ROOT" <<'PYLOCK'
+import errno, os, re, shutil, sys
+batch_path, root = sys.argv[1], sys.argv[2]
+os.makedirs(root, exist_ok=True)
+
+def map_path(rpath):
+    rel = rpath.strip("/").replace("..", "")
+    return os.path.join(root, rel)
+
+force_fail = os.environ.get("MOCK_LOCK_EXIT", "")
+with open(batch_path, "r", encoding="utf-8") as fh:
+    lines = [ln.strip() for ln in fh if ln.strip()]
+
+for line in lines:
+    ignore = line.startswith("-")
+    cmd_line = line[1:] if ignore else line
+    rc = 0
+    if force_fail and ("rename " in cmd_line or ".lock" in cmd_line) and not cmd_line.startswith("mkdir ") and not cmd_line.startswith("put "):
+        rc = int(force_fail) if force_fail.isdigit() else 1
+    else:
+        m = re.fullmatch(r'mkdir "?([^"]+)"?', cmd_line)
+        if m:
+            p = map_path(m.group(1))
+            try:
+                if ignore:
+                    os.makedirs(p, exist_ok=True)
+                else:
+                    os.makedirs(os.path.dirname(p), exist_ok=True)
+                    os.mkdir(p)
+            except OSError:
+                rc = 1
+        elif (m := re.fullmatch(r'put "([^"]+)" "([^"]+)"', cmd_line)):
+            src, dst = m.group(1), map_path(m.group(2))
+            if not os.path.isdir(os.path.dirname(dst)) or not os.path.isfile(src):
+                rc = 1
+            else:
+                shutil.copyfile(src, dst)
+        elif (m := re.fullmatch(r'get "([^"]+)" "([^"]+)"', cmd_line)):
+            src, dst = map_path(m.group(1)), m.group(2)
+            if not os.path.isfile(src):
+                rc = 1
+            else:
+                shutil.copyfile(src, dst)
+        elif (m := re.fullmatch(r'rename "([^"]+)" "([^"]+)"', cmd_line)):
+            src, dst = map_path(m.group(1)), map_path(m.group(2))
+            # Match OpenSSH sftp-server: refuse rename if destination already exists (even if empty dir).
+            if not os.path.exists(src) or os.path.exists(dst):
+                rc = 1
+            else:
+                os.rename(src, dst)
+        elif (m := re.fullmatch(r'rm "([^"]+)"', cmd_line)):
+            p = map_path(m.group(1))
+            try:
+                os.unlink(p)
+            except OSError:
+                rc = 1
+        elif (m := re.fullmatch(r'rmdir "([^"]+)"', cmd_line)):
+            p = map_path(m.group(1))
+            try:
+                os.rmdir(p)
+            except OSError:
+                rc = 1
+        elif (m := re.fullmatch(r'ls -1 "([^"]+)"', cmd_line)):
+            raw = m.group(1)
+            p = map_path(raw)
+            if os.path.isdir(p):
+                for name in sorted(os.listdir(p)):
+                    print(f"{raw.rstrip('/')}/{name}")
+            elif os.path.isfile(p):
+                print(raw)
+            else:
+                rc = 1
+        elif (m := re.fullmatch(r'chmod [0-9]+ "([^"]+)"', cmd_line)):
+            rc = 0
+        else:
+            rc = 0
+    if rc != 0 and not ignore:
+        if os.environ.get("MOCK_LOCK_SWAP_ON_FAIL"):
+            pass
+        sys.exit(rc)
+if os.environ.get("MOCK_SWAP_LOCK_DIR") and any("owner." in ln and ln.startswith("put ") for ln in lines):
+    # Optional hook: simulate another owner replacing the lock dir right after stage/put.
+    swap_dir = os.environ["MOCK_SWAP_LOCK_DIR"]
+    target_lock = map_path(swap_dir)
+    if os.path.isdir(target_lock):
+        for fn in os.listdir(target_lock):
+            os.unlink(os.path.join(target_lock, fn))
+        with open(os.path.join(target_lock, "owner.foreign"), "w", encoding="utf-8") as fh:
+            import time as _t
+            fh.write(f"{int(_t.time()):010d}:foreign\n")
+sys.exit(0)
+PYLOCK
+    exit $?
+  fi
+  # download batch ("get <remote> <local>"): serve MOCK_REMOTE_BUNDLE or MOCK_REMOTE_INDEX
   rsrc=$(sed -n 's/^get "\([^"]*\)" "[^"]*".*/\1/p' "$batch" | tail -1)
   dst=$(sed -n 's/^get "[^"]*" "\([^"]*\)".*/\1/p' "$batch" | tail -1)
   if [ -n "$dst" ]; then
     case "$rsrc" in
-      *.lock/nonce)
-        if [ -n "${MOCK_NONCE_FILE:-}" ] && [ -f "$MOCK_NONCE_FILE" ]; then
-          cp "$MOCK_NONCE_FILE" "$dst"; exit 0
-        elif [ -n "${MOCK_NONCE_STORE:-}" ] && [ -f "$MOCK_NONCE_STORE" ]; then
-          cp "$MOCK_NONCE_STORE" "$dst"; exit 0
-        fi
+      *.lock*/owner.*|*.lock/nonce)
         exit 1
         ;;
       *.bundle)
@@ -77,7 +171,8 @@ if [ -n "$batch" ]; then
   first=$(head -n1 "$batch")
   # absence-evidence probe: tolerant ancestor -mkdir lines + ONE strict final
   # mkdir — keyed on content, because the probe's first line is an ancestor.
-  grep -q '^mkdir ".*\.lock"' "$batch" && exit "${MOCK_LOCK_EXIT:-0}"
+  grep -q '^rename ".*\.lock\.stage\.' "$batch" && exit "${MOCK_LOCK_EXIT:-0}"
+  grep -q '^mkdir ".*\.lock' "$batch" && exit "${MOCK_LOCK_EXIT:-0}"
   grep -q '^mkdir "' "$batch" && exit "${MOCK_MKDIR_EXIT:-0}"
   case "$first" in
     '-ls "'*) exit "${MOCK_ROOT_LS_EXIT:-0}" ;;  # root liveness probe
@@ -409,7 +504,7 @@ expect 6 "public verify detects content mismatch"  -- bash "$PUB" --slug ok3 --p
 # --- transport failure fails closed at the bundle sync / version gate (no || true left to swallow it) ---
 export MOCK_SFTP_EXIT=255 MOCK_CURL_BODY="$good"
 expect 5 "transport-dead bundle sync/version gate => exit 5" -- bash "$PUB" --slug ok4 --force "$good"
-grep -qE 'could not create .*\.lock|could not download remote history bundle|could not list the existing versions' "$WORK/errout" \
+grep -qE 'could not stage SFTP publish lock .*\.lock|could not create .*\.lock|could not download remote history bundle|could not list the existing versions' "$WORK/errout" \
   && echo "PASS transport-dead dies before any upload" \
   || { echo "FAIL: bundle/version-gate message missing"; sed 's/^/  | /' "$WORK/errout"; fails=$((fails+1)); }
 unset MOCK_SFTP_EXIT
@@ -1269,44 +1364,59 @@ else
   echo "FAIL: OpenSSH history upload removed prior bundle before rename"; grep -E '^-rm ".*/_history/.*\.bundle"$' "$MOCK_LOG"; fails=$((fails+1))
 fi
 
-# 4d. Generic non-Access 302 redirect on /_history/* and legacy 404 both refuse with exit 8 before upload
+# 4d. Generic & spoofed non-Access 302 redirects on /_history/* and legacy 404 all refuse with exit 8 before upload
 rm -f "$MOCK_LOG"
 MOCK_HISTORY_HTTP_CODE=302 MOCK_HISTORY_LOCATION='https://example.invalid/login' \
   expect 8 "private /_history generic 302 (non-Access) refuses" -- bash "$PUB" --slug hist-302 "$good"
 ! grep -q '^put ' "$MOCK_LOG" && echo "PASS generic 302 on /_history blocks before upload" || { echo "FAIL: 302 uploaded"; fails=$((fails+1)); }
 rm -f "$MOCK_LOG"
+MOCK_HISTORY_HTTP_CODE=302 MOCK_HISTORY_LOCATION='https://attacker.example/cdn-cgi/access/login' \
+  expect 8 "private /_history spoofed /cdn-cgi/access host refuses" -- bash "$PUB" --slug hist-spoof1 "$good"
+! grep -q '^put ' "$MOCK_LOG" && echo "PASS spoofed /cdn-cgi/access host blocks before upload" || { echo "FAIL: spoof1 uploaded"; fails=$((fails+1)); }
+rm -f "$MOCK_LOG"
+MOCK_HISTORY_HTTP_CODE=302 MOCK_HISTORY_LOCATION='https://evil.example/?next=team.cloudflareaccess.com' \
+  expect 8 "private /_history spoofed cloudflareaccess query refuses" -- bash "$PUB" --slug hist-spoof2 "$good"
+! grep -q '^put ' "$MOCK_LOG" && echo "PASS spoofed cloudflareaccess query blocks before upload" || { echo "FAIL: spoof2 uploaded"; fails=$((fails+1)); }
+rm -f "$MOCK_LOG"
 MOCK_HISTORY_HTTP_CODE=404 expect 8 "legacy private /_history 404 refuses" -- bash "$PUB" --slug hist-404-leg "$good"
 ! grep -q '^put ' "$MOCK_LOG" && echo "PASS legacy /_history 404 blocks before upload" || { echo "FAIL: legacy 404 uploaded"; fails=$((fails+1)); }
 
-# 4e. SFTP lock contention aborts with exit 5 before any upload
-rm -f "$MOCK_LOG"
-MOCK_LOCK_EXIT=1 expect 5 "SFTP lock contention aborts before upload" -- bash "$PUB" --slug locked-slug "$good"
-! grep -q '^put ' "$MOCK_LOG" && echo "PASS SFTP lock contention blocks before upload" || { echo "FAIL: lock contention uploaded"; fails=$((fails+1)); }
-
-# 4e2. OpenSSH stale lock (>300s) is safely reclaimed and released only when nonce matches
-stale_nonce="$WORK/stale-nonce.txt"
-printf '%s:999.old\n' "$(( $(date -u +%s) - 600 ))" > "$stale_nonce"
-live_nonce_store="$WORK/live-nonce.txt"
-rm -f "$live_nonce_store" "$MOCK_LOG"
-stale_rc=0
-MOCK_LOCK_EXIT=1 MOCK_NONCE_FILE="$stale_nonce" MOCK_NONCE_STORE="$live_nonce_store" \
-  bash "$PUB" --slug stale-slug "$good" >/dev/null 2>"$WORK/stale.err" || stale_rc=$?
-# Note: in mock, mkdir "*.lock" always exits 1; verify reclaim attempted .reclaim + recheck
-if grep -q '\.lock\.reclaim' "$MOCK_LOG"; then
-  echo "PASS OpenSSH stale lock (>300s) triggers serialized .reclaim recovery"
+# 4e. SFTP lock contention aborts with exit 5 before any upload (real POSIX lock fs)
+MOCK_LOCK_FS="$WORK/mock-lock-fs"
+rm -rf "$MOCK_LOCK_FS" "$MOCK_LOG"
+mkdir -p "$MOCK_LOCK_FS/domains/example.invalid/public_html/_history/codex/private/locked-slug.lock"
+printf '%010d:active-owner\n' "$(date -u +%s)" > "$MOCK_LOCK_FS/domains/example.invalid/public_html/_history/codex/private/locked-slug.lock/owner.active"
+MOCK_LOCK_ROOT="$MOCK_LOCK_FS" expect 5 "SFTP lock contention aborts before upload" -- bash "$PUB" --slug locked-slug "$good"
+if ! grep -q 'index\.html\.tmp' "$MOCK_LOG" && [ -f "$MOCK_LOCK_FS/domains/example.invalid/public_html/_history/codex/private/locked-slug.lock/owner.active" ]; then
+  echo "PASS SFTP lock contention blocks before upload and preserves active owner"
 else
-  echo "FAIL: OpenSSH stale lock did not trigger .reclaim"; cat "$MOCK_LOG"; sed 's/^/  | /' "$WORK/stale.err"; fails=$((fails+1))
+  echo "FAIL: lock contention uploaded or disturbed active owner"; cat "$MOCK_LOG"; fails=$((fails+1))
 fi
 
-# 4e3. OpenSSH release_history_lock leaves lock intact when stored nonce differs
-other_nonce="$WORK/other-nonce.txt"
-printf '%s:other-owner\n' "$(date -u +%s)" > "$other_nonce"
-rm -f "$MOCK_LOG"
-MOCK_NONCE_FILE="$other_nonce" bash "$PUB" --slug nonce-keep "$good" >/dev/null 2>"$WORK/nkeep.err" || true
-if ! grep -q '^-rmdir ".*nonce-keep\.lock"' "$MOCK_LOG"; then
-  echo "PASS OpenSSH release_history_lock refuses to remove lock owned by another nonce"
+# 4e2. OpenSSH stale lock (>300s) is atomically reclaimed, publish succeeds (rc=0), and lock+stage are cleaned up
+rm -rf "$MOCK_LOCK_FS" "$MOCK_LOG"
+stale_dir="$MOCK_LOCK_FS/domains/example.invalid/public_html/_history/codex/private/stale-slug.lock"
+mkdir -p "$stale_dir"
+printf '%010d:dead-proc\n' "$(( $(date -u +%s) - 600 ))" > "$stale_dir/owner.dead"
+stale_rc=0
+MOCK_LOCK_ROOT="$MOCK_LOCK_FS" bash "$PUB" --slug stale-slug "$good" >/dev/null 2>"$WORK/stale.err" || stale_rc=$?
+leftover_stages=$(find "$MOCK_LOCK_FS" -name '*.stage.*' 2>/dev/null | wc -l | tr -d ' ')
+if [ "$stale_rc" -eq 0 ] && [ ! -e "$stale_dir" ] && [ "$leftover_stages" -eq 0 ] && grep -q 'index\.html\.tmp' "$MOCK_LOG"; then
+  echo "PASS OpenSSH stale lock (>300s) reclaims cleanly, publishes (rc=0), and removes lock+stage"
 else
-  echo "FAIL: OpenSSH release_history_lock removed foreign lock"; grep 'nonce-keep\.lock' "$MOCK_LOG"; fails=$((fails+1))
+  echo "FAIL: OpenSSH stale lock reclaim (rc=$stale_rc leftover_stages=$leftover_stages exists=$([ -e "$stale_dir" ] && echo yes || echo no))"; cat "$MOCK_LOG"; sed 's/^/  | /' "$WORK/stale.err"; fails=$((fails+1))
+fi
+
+# 4e3. OpenSSH lock replaced by another owner before upload aborts with exit 5 and leaves foreign lock intact
+rm -rf "$MOCK_LOCK_FS" "$MOCK_LOG"
+swap_rc=0
+MOCK_LOCK_ROOT="$MOCK_LOCK_FS" MOCK_SWAP_LOCK_DIR="domains/example.invalid/public_html/_history/codex/private/swap-slug.lock" \
+  bash "$PUB" --slug swap-slug "$good" >/dev/null 2>"$WORK/swap.err" || swap_rc=$?
+foreign_owner="$MOCK_LOCK_FS/domains/example.invalid/public_html/_history/codex/private/swap-slug.lock/owner.foreign"
+if [ "$swap_rc" -eq 5 ] && [ -f "$foreign_owner" ] && ! grep -q 'index\.html\.tmp' "$MOCK_LOG"; then
+  echo "PASS OpenSSH renew/release aborts before upload and preserves replacement foreign lock"
+else
+  echo "FAIL: OpenSSH lock replacement (rc=$swap_rc foreign=$([ -f "$foreign_owner" ] && echo yes || echo no))"; cat "$MOCK_LOG"; sed 's/^/  | /' "$WORK/swap.err"; fails=$((fails+1))
 fi
 
 # 4f. Normal publish merges disjoint local-only (v1) + remote (v2) bundles into v3 (3 commits)
@@ -1333,13 +1443,25 @@ mkdir -p "$PY_SFTP_BIN"
 cat > "$PY_SFTP_BIN/python3" <<PYSFTP
 #!/usr/bin/env bash
 case "\$1" in
-  -c) exit 0 ;;
+  -c)
+    case "\${2:-}" in
+      *paramiko*) exit 0 ;;
+      *) exec "$REAL_PY" "\$@" ;;
+    esac
+    ;;
   */sftp_helper.py)
     op=\$2
     echo "sftp_helper \$*" >> "\${PY_SFTP_LOG:?}"
     case "\$op" in
       exists) exit 1 ;;
-      acquire_lock) exit "\${PY_LOCK_RC:-0}" ;;
+      acquire_lock)
+        [ "\${PY_LOCK_RC:-0}" -eq 0 ] && date -u +%s
+        exit "\${PY_LOCK_RC:-0}"
+        ;;
+      renew_lock)
+        [ "\${PY_RENEW_RC:-0}" -eq 0 ] && date -u +%s
+        exit "\${PY_RENEW_RC:-0}"
+        ;;
       release_lock) exit 0 ;;
       get) exit 1 ;;
       versions) exit 0 ;;
@@ -1369,14 +1491,16 @@ py_pub_rc=0
 env PATH="$PY_SFTP_BIN:$PATH" PY_SFTP_LOG="$PY_SFTP_LOG" bash "$PUB" --slug py-slug "$good" >"$WORK/out" 2>"$WORK/py-pub.err" || py_pub_rc=$?
 acq_line=$(grep -n '^sftp_helper .* acquire_lock ' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
 get_line=$(grep -n '^sftp_helper .* get ' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
+rn1_line=$(grep -n '^sftp_helper .* renew_lock ' "$PY_SFTP_LOG" | sed -n '1p' | cut -d: -f1 || true)
 uf_line=$(grep -n '^sftp_helper .* upload_file ' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
+rn2_line=$(grep -n '^sftp_helper .* renew_lock ' "$PY_SFTP_LOG" | sed -n '2p' | cut -d: -f1 || true)
 up_line=$(grep -n '^sftp_helper .* upload .* -$' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
 rel_line=$(grep -n '^sftp_helper .* release_lock ' "$PY_SFTP_LOG" | head -n1 | cut -d: -f1 || true)
-if [ "$py_pub_rc" -eq 0 ] && [ -n "$acq_line" ] && [ -n "$get_line" ] && [ -n "$uf_line" ] && [ -n "$up_line" ] && [ -n "$rel_line" ] \
-   && [ "$acq_line" -lt "$get_line" ] && [ "$get_line" -lt "$uf_line" ] && [ "$uf_line" -lt "$up_line" ] && [ "$up_line" -lt "$rel_line" ]; then
-  echo "PASS USE_PY=1 executes acquire_lock -> get -> upload_file -> upload ... - -> release_lock"
+if [ "$py_pub_rc" -eq 0 ] && [ -n "$acq_line" ] && [ -n "$get_line" ] && [ -n "$rn1_line" ] && [ -n "$uf_line" ] && [ -n "$rn2_line" ] && [ -n "$up_line" ] && [ -n "$rel_line" ] \
+   && [ "$acq_line" -lt "$get_line" ] && [ "$get_line" -lt "$rn1_line" ] && [ "$rn1_line" -lt "$uf_line" ] && [ "$uf_line" -lt "$rn2_line" ] && [ "$rn2_line" -lt "$up_line" ] && [ "$up_line" -lt "$rel_line" ]; then
+  echo "PASS USE_PY=1 executes acquire_lock -> get -> renew_lock -> upload_file -> renew_lock -> upload ... - -> release_lock"
 else
-  echo "FAIL: USE_PY=1 publish (rc=$py_pub_rc acq=$acq_line get=$get_line uf=$uf_line up=$up_line rel=$rel_line)"; cat "$PY_SFTP_LOG"; sed 's/^/  | /' "$WORK/py-pub.err"; fails=$((fails+1))
+  echo "FAIL: USE_PY=1 publish (rc=$py_pub_rc acq=$acq_line get=$get_line rn1=$rn1_line uf=$uf_line rn2=$rn2_line up=$up_line rel=$rel_line)"; cat "$PY_SFTP_LOG"; sed 's/^/  | /' "$WORK/py-pub.err"; fails=$((fails+1))
 fi
 : > "$PY_SFTP_LOG"
 py_lock_rc=0

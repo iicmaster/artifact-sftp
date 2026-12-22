@@ -6,7 +6,7 @@ so the password never crosses argv or the environment. Host key is verified agai
 the same pinned known_hosts file the OpenSSH path uses.
 
 ops: exists RPATH | upload LOCAL RPATH [VERSIONED_NAME] | upload_file LOCAL RFILE
-      | acquire_lock LOCKDIR NONCE | release_lock LOCKDIR NONCE
+      | acquire_lock LOCKDIR TOKEN | renew_lock LOCKDIR TOKEN [LAST_RENEW_EPOCH] | release_lock LOCKDIR TOKEN
       | delete RPATH | delete_file RFILE | list RBASE | versions RPATH | get RFILE LFILE
 Exit: 0 ok | 1 remote path confirmed absent (exists/get only) | 2 usage
       | 4 refused/failed (messages on stderr) | 5 concurrent lock conflict | 10 outside the MCP adapter
@@ -22,9 +22,12 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import io
 import os
+import re
 import secrets
 import sys
+import time
 
 CONFIG = os.path.expanduser("~/.config/artifact-sftp/config")
 MAX_BYTES = 5 * 1024 * 1024  # 5 MiB safety ceiling for HTML artifacts
@@ -34,16 +37,30 @@ EXIT_USAGE = 2
 EXIT_FAILED = 4
 EXIT_CONFLICT = 5
 LOCK_STALE_SECS = 300
+LOCK_RENEW_MARGIN_SECS = 30
+LOCK_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+LOCK_OWNER_RE = re.compile(r"^owner\.[A-Za-z0-9._-]{1,64}$")
 
 
-def _lock_age_seconds(held_nonce: str | None, stat_mtime: float | None, now: float) -> float | None:
-    if held_nonce:
-        head = held_nonce.split(":", 1)[0]
+def _lock_age_seconds(held_raw: str | None, stat_mtime: float | None, now: float) -> float | None:
+    if held_raw:
+        head = held_raw.split(":", 1)[0]
         if head.isdigit():
             return now - float(int(head))
     if isinstance(stat_mtime, (int, float)) and stat_mtime > 0:
         return now - float(stat_mtime)
     return None
+
+
+def _validate_lock_args(lockdir: str, token: str | None = None) -> None:
+    if not lockdir or lockdir.endswith("/") or ".." in lockdir.split("/"):
+        _fail(f"invalid lock path: {lockdir!r}", EXIT_USAGE)
+    if token is not None and not LOCK_TOKEN_RE.fullmatch(token):
+        _fail("invalid lock token", EXIT_USAGE)
+
+
+def _format_lock_payload(epoch: int, token: str) -> bytes:
+    return f"{epoch:010d}:{token}\n".encode("utf-8")
 
 
 def require_mcp_call():
@@ -156,7 +173,7 @@ def mkdirs(sftp, path):
 def main():
     require_mcp_call()
     if len(sys.argv) < 3:
-        _fail("usage: sftp_helper.py exists|upload|upload_file|acquire_lock|release_lock|delete|delete_file|list|versions|get ARGS", EXIT_USAGE)
+        _fail("usage: sftp_helper.py exists|upload|upload_file|acquire_lock|renew_lock|release_lock|delete|delete_file|list|versions|get ARGS", EXIT_USAGE)
     op = sys.argv[1]
     cfg = read_cfg()
     t, sftp = connect(cfg)
@@ -277,115 +294,177 @@ def main():
                 raise
         elif op == "acquire_lock":
             if len(sys.argv) < 4:
-                _fail("usage: sftp_helper.py acquire_lock LOCKDIR NONCE", EXIT_USAGE)
-            lockdir, nonce = sys.argv[2], sys.argv[3]
-            if not lockdir or lockdir.endswith("/") or ".." in lockdir.split("/"):
-                _fail(f"invalid lock path: {lockdir!r}", EXIT_USAGE)
-            if not nonce or "\n" in nonce or "\r" in nonce:
-                _fail("invalid lock nonce", EXIT_USAGE)
+                _fail("usage: sftp_helper.py acquire_lock LOCKDIR TOKEN", EXIT_USAGE)
+            lockdir, token = sys.argv[2], sys.argv[3]
+            _validate_lock_args(lockdir, token)
             parent = os.path.dirname(lockdir.rstrip("/"))
             if parent:
                 mkdirs(sftp, parent)
-            import io as _io
-            import time as _time
-            try:
-                sftp.mkdir(lockdir)
-            except (IOError, OSError) as e:
-                try:
-                    st_lock = sftp.stat(lockdir)
-                except Exception:
-                    raise e
-                now = _time.time()
-                held_nonce = None
-                try:
-                    nbuf = _io.BytesIO()
-                    sftp.getfo(lockdir + "/nonce", nbuf)
-                    held_nonce = nbuf.getvalue().decode("utf-8", errors="replace").strip()
-                except Exception:
-                    held_nonce = None
-                age = _lock_age_seconds(held_nonce, getattr(st_lock, "st_mtime", None), now)
-                if age is None or age <= LOCK_STALE_SECS:
-                    _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
-                # Serialize stale-lock reclaim via sibling .reclaim mkdir.
-                reclaim_dir = lockdir + ".reclaim"
-                try:
-                    sftp.mkdir(reclaim_dir)
-                except (IOError, OSError):
-                    try:
-                        rst = sftp.stat(reclaim_dir)
-                        rmtime = getattr(rst, "st_mtime", None)
-                        if isinstance(rmtime, (int, float)) and (now - rmtime) > LOCK_STALE_SECS:
-                            with contextlib.suppress(Exception):
-                                sftp.rmdir(reclaim_dir)
-                            sftp.mkdir(reclaim_dir)
-                        else:
-                            _fail(f"concurrent publish lock reclaim in progress: {lockdir}", EXIT_CONFLICT)
-                    except SystemExit:
-                        raise
-                    except Exception:
-                        _fail(f"concurrent publish lock reclaim in progress: {lockdir}", EXIT_CONFLICT)
-                try:
-                    recheck_nonce = None
-                    try:
-                        rbuf = _io.BytesIO()
-                        sftp.getfo(lockdir + "/nonce", rbuf)
-                        recheck_nonce = rbuf.getvalue().decode("utf-8", errors="replace").strip()
-                    except Exception:
-                        recheck_nonce = None
-                    if recheck_nonce != held_nonce:
-                        _fail(f"concurrent publish lock refreshed: {lockdir}", EXIT_CONFLICT)
-                    with contextlib.suppress(Exception):
-                        sftp.remove(lockdir + "/nonce")
-                    with contextlib.suppress(Exception):
-                        sftp.rmdir(lockdir)
-                    try:
-                        sftp.mkdir(lockdir)
-                    except (IOError, OSError):
-                        _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
-                finally:
-                    with contextlib.suppress(Exception):
-                        sftp.rmdir(reclaim_dir)
-            try:
-                sftp.putfo(_io.BytesIO((nonce + "\n").encode("utf-8")), lockdir + "/nonce")
+            stage_dir = f"{lockdir}.stage.{token}"
+            owner_name = f"owner.{token}"
+            stage_owner = f"{stage_dir}/{owner_name}"
+            now = int(time.time())
+            payload = _format_lock_payload(now, token)
+
+            def _cleanup_stage() -> None:
                 with contextlib.suppress(Exception):
-                    sftp.chmod(lockdir + "/nonce", 0o600)
+                    sftp.remove(stage_owner)
+                with contextlib.suppress(Exception):
+                    sftp.rmdir(stage_dir)
+
+            try:
+                sftp.mkdir(stage_dir)
+                sftp.putfo(io.BytesIO(payload), stage_owner)
+                with contextlib.suppress(Exception):
+                    sftp.chmod(stage_owner, 0o600)
             except Exception:
-                with contextlib.suppress(Exception):
-                    sftp.remove(lockdir + "/nonce")
-                with contextlib.suppress(Exception):
-                    sftp.rmdir(lockdir)
+                _cleanup_stage()
                 raise
-        elif op == "release_lock":
-            if len(sys.argv) < 4:
-                _fail("usage: sftp_helper.py release_lock LOCKDIR NONCE", EXIT_USAGE)
-            lockdir, nonce = sys.argv[2], sys.argv[3]
-            if not lockdir or lockdir.endswith("/") or ".." in lockdir.split("/"):
-                _fail(f"invalid lock path: {lockdir!r}", EXIT_USAGE)
-            nonce_path = lockdir + "/nonce"
+
+            acquired = False
             try:
-                sftp.stat(lockdir)
+                try:
+                    sftp.rename(stage_dir, lockdir)
+                    acquired = True
+                except (IOError, OSError) as rename_exc:
+                    try:
+                        st_lock = sftp.stat(lockdir)
+                    except Exception:
+                        raise rename_exc
+                    try:
+                        entries = [e for e in sftp.listdir(lockdir) if e not in (".", "..")]
+                    except Exception as e:
+                        if _remote_enoent(e):
+                            # Lock disappeared between stat and listdir; retry atomic rename once.
+                            try:
+                                sftp.rename(stage_dir, lockdir)
+                                acquired = True
+                            except (IOError, OSError):
+                                _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
+                        else:
+                            raise
+                    if not acquired:
+                        now_check = float(int(time.time()))
+                        if not entries:
+                            # Empty abandoned lock dir (crash between rm owner.* and rmdir).
+                            try:
+                                sftp.rmdir(lockdir)
+                            except (IOError, OSError):
+                                _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
+                            try:
+                                sftp.rename(stage_dir, lockdir)
+                                acquired = True
+                            except (IOError, OSError):
+                                _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
+                        else:
+                            stale_entries: list[str] = []
+                            for entry in entries:
+                                if not (LOCK_OWNER_RE.fullmatch(entry) or entry == "nonce"):
+                                    _fail(f"concurrent publish lock held (unknown entry): {lockdir}", EXIT_CONFLICT)
+                                epath = f"{lockdir}/{entry}"
+                                held_raw = None
+                                emtime = getattr(st_lock, "st_mtime", None)
+                                try:
+                                    est = sftp.stat(epath)
+                                    emtime = getattr(est, "st_mtime", emtime)
+                                    ebuf = io.BytesIO()
+                                    sftp.getfo(epath, ebuf)
+                                    held_raw = ebuf.getvalue().decode("utf-8", errors="replace").strip()
+                                except Exception as e:
+                                    if _remote_enoent(e):
+                                        continue
+                                    _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
+                                age = _lock_age_seconds(held_raw, emtime, now_check)
+                                if age is None or age <= LOCK_STALE_SECS:
+                                    _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
+                                stale_entries.append(entry)
+                            removed_any = False
+                            for entry in stale_entries:
+                                try:
+                                    sftp.remove(f"{lockdir}/{entry}")
+                                    removed_any = True
+                                except Exception as e:
+                                    if not _remote_enoent(e):
+                                        _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
+                            if not removed_any:
+                                _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
+                            try:
+                                sftp.rmdir(lockdir)
+                            except (IOError, OSError):
+                                _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
+                            try:
+                                sftp.rename(stage_dir, lockdir)
+                                acquired = True
+                            except (IOError, OSError):
+                                _fail(f"concurrent publish lock held: {lockdir}", EXIT_CONFLICT)
+                print(f"{now}")
+            finally:
+                if not acquired:
+                    _cleanup_stage()
+        elif op == "renew_lock":
+            if len(sys.argv) < 4:
+                _fail("usage: sftp_helper.py renew_lock LOCKDIR TOKEN [LAST_RENEW_EPOCH]", EXIT_USAGE)
+            lockdir, token = sys.argv[2], sys.argv[3]
+            _validate_lock_args(lockdir, token)
+            last_renew: int | None = None
+            if len(sys.argv) >= 5 and sys.argv[4]:
+                if not sys.argv[4].isdigit():
+                    _fail("invalid last_renew epoch", EXIT_USAGE)
+                last_renew = int(sys.argv[4])
+            now = int(time.time())
+            max_age = LOCK_STALE_SECS - LOCK_RENEW_MARGIN_SECS
+            if last_renew is not None and last_renew > 0 and (now - last_renew) >= max_age:
+                _fail(f"publish lock lease expired locally before renewal: {lockdir}", EXIT_CONFLICT)
+            owner_name = f"owner.{token}"
+            owner_path = f"{lockdir}/{owner_name}"
+            try:
+                entries = [e for e in sftp.listdir(lockdir) if e not in (".", "..")]
             except Exception as e:
                 if _remote_enoent(e):
-                    return
-                _fail(f"release_lock stat failed for {lockdir!r}: {e!r}")
-            import io as _io
-            held = None
+                    _fail(f"publish lock lost: {lockdir}", EXIT_CONFLICT)
+                _fail(f"renew_lock listdir failed for {lockdir!r}: {e!r}")
+            if entries != [owner_name]:
+                _fail(f"publish lock lost (unexpected entries): {lockdir}", EXIT_CONFLICT)
             try:
-                buf = _io.BytesIO()
-                sftp.getfo(nonce_path, buf)
-                held = buf.getvalue().decode("utf-8", errors="replace").strip()
+                buf = io.BytesIO()
+                sftp.getfo(owner_path, buf)
+                held_raw = buf.getvalue().decode("utf-8", errors="replace").strip()
+            except Exception as e:
+                if _remote_enoent(e):
+                    _fail(f"publish lock lost: {lockdir}", EXIT_CONFLICT)
+                _fail(f"renew_lock read failed for {lockdir!r}: {e!r}")
+            head = held_raw.split(":", 1)[0]
+            if not head.isdigit() or (now - int(head)) >= max_age:
+                _fail(f"publish lock lease expired before renewal: {lockdir}", EXIT_CONFLICT)
+            # Open with r+ (no O_CREAT): fails ENOENT atomically if owner file was removed.
+            try:
+                with sftp.open(owner_path, "r+") as fh:
+                    fh.write(_format_lock_payload(now, token))
+            except Exception as e:
+                if _remote_enoent(e):
+                    _fail(f"publish lock lost during renewal: {lockdir}", EXIT_CONFLICT)
+                _fail(f"renew_lock write failed for {lockdir!r}: {e!r}")
+            try:
+                post_entries = [e for e in sftp.listdir(lockdir) if e not in (".", "..")]
+            except Exception as e:
+                _fail(f"publish lock lost after renewal: {lockdir} ({e!r})", EXIT_CONFLICT)
+            if post_entries != [owner_name]:
+                _fail(f"publish lock lost (replaced during renewal): {lockdir}", EXIT_CONFLICT)
+            print(f"{now}")
+        elif op == "release_lock":
+            if len(sys.argv) < 4:
+                _fail("usage: sftp_helper.py release_lock LOCKDIR TOKEN", EXIT_USAGE)
+            lockdir, token = sys.argv[2], sys.argv[3]
+            _validate_lock_args(lockdir, token)
+            owner_path = f"{lockdir}/owner.{token}"
+            # Remove ONLY our own owner file; POSIX rmdir never removes a dir holding another owner's file.
+            try:
+                sftp.remove(owner_path)
             except Exception as e:
                 if not _remote_enoent(e):
-                    _fail(f"release_lock nonce read failed for {lockdir!r}: {e!r}")
-            if held != nonce:
-                return  # Never remove a lock owned by another publisher (or unverified).
+                    _fail(f"release_lock remove failed for {owner_path!r}: {e!r}")
             with contextlib.suppress(Exception):
-                sftp.remove(nonce_path)
-            try:
                 sftp.rmdir(lockdir)
-            except Exception as e:
-                if not _remote_enoent(e):
-                    _fail(f"release_lock rmdir failed for {lockdir!r}: {e!r}")
         elif op == "delete_file":
             rfile = sys.argv[2]
             if not rfile or rfile.endswith("/") or ".." in rfile.split("/"):

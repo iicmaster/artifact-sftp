@@ -192,10 +192,265 @@ LIVE_INDEX=''
 ERR_TMP=''
 MERGED_SEED_TMP=''
 HISTORY_LOCK_DIR=''
-LOCK_NONCE=''
+LOCK_TOKEN=''
+LOCK_LAST_RENEW=0
+LOCK_STALE_SECS=300
+LOCK_RENEW_MARGIN_SECS=30
 HISTORY_LOCK_HELD=0
+
+_sftp_list_dir() { # <remote_dir> <out_entries_file> -> 0 ok | 1 error
+  local rdir=$1 out=$2 b raw
+  b=$(mktemp 2>/dev/null) || return 1
+  raw=$(mktemp 2>/dev/null) || { rm -f "$b"; return 1; }
+  printf 'ls -1 "%s"\n' "$rdir" > "$b"
+  if ! _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >"$raw" 2>/dev/null; then
+    rm -f "$b" "$raw"
+    return 1
+  fi
+  rm -f "$b"
+  "$PY" - "$raw" > "$out" <<'PYEOF'
+import os, sys
+seen = set()
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        s = line.strip()
+        if not s or s.startswith("sftp>") or s.startswith("ls "):
+            continue
+        name = os.path.basename(s.rstrip("/"))
+        if name and name not in (".", ".."):
+            seen.add(name)
+for name in sorted(seen):
+    print(name)
+PYEOF
+  local rc=$?
+  rm -f "$raw"
+  return "$rc"
+}
+
+acquire_history_lock() {
+  local now stage_dir owner_name stage_owner owner_tmp b ls_out entry lf held_raw head now_check stale_entries=() removed_any=0
+  HISTORY_LOCK_DIR="$HISTORY_PARENT/${SLUG}.lock"
+  LOCK_TOKEN="$$.${RANDOM}.$(LC_ALL=C od -An -N6 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || printf '%s' "${RANDOM}")"
+  now=$(date -u +%s)
+  if [ "$USE_PY" = 1 ]; then
+    local lock_rc=0 out_epoch=''
+    ERR_TMP=$(mktemp)
+    out_epoch=$(_timeout 30 "$PY" "$HELPER" acquire_lock "$HISTORY_LOCK_DIR" "$LOCK_TOKEN" 2>"$ERR_TMP") || lock_rc=$?
+    if [ "$lock_rc" -eq 5 ]; then
+      lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+      die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}"
+    elif [ "$lock_rc" -ne 0 ]; then
+      lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+      die 5 "could not acquire SFTP publish lock $HISTORY_LOCK_DIR (exit $lock_rc${lreason:+: $lreason})"
+    fi
+    rm -f "$ERR_TMP"; ERR_TMP=''
+    out_epoch=$(printf '%s\n' "$out_epoch" | tail -n1 | tr -d ' \r\n')
+    [[ "$out_epoch" =~ ^[0-9]+$ ]] && LOCK_LAST_RENEW="$out_epoch" || LOCK_LAST_RENEW="$now"
+    HISTORY_LOCK_HELD=1
+    return 0
+  fi
+
+  stage_dir="${HISTORY_LOCK_DIR}.stage.${LOCK_TOKEN}"
+  owner_name="owner.${LOCK_TOKEN}"
+  stage_owner="${stage_dir}/${owner_name}"
+  _cleanup_lock_stage() {
+    local cb
+    cb=$(mktemp 2>/dev/null || true)
+    if [ -n "$cb" ]; then
+      {
+        printf -- '-rm "%s"\n' "$stage_owner"
+        printf -- '-rmdir "%s"\n' "$stage_dir"
+      } > "$cb"
+      _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$cb" "$DEST" >/dev/null 2>&1 || true
+      rm -f "$cb"
+    fi
+  }
+
+  owner_tmp=$(mktemp) || die 5 "could not stage SFTP publish lock owner file"
+  printf '%010d:%s\n' "$now" "$LOCK_TOKEN" > "$owner_tmp"
+  ERR_TMP=$(mktemp)
+  BATCH=$(mktemp)
+  {
+    printf -- '-mkdir %s/_history\n' "$REMOTE_DIR"
+    printf -- '-mkdir %s/_history/%s\n' "$REMOTE_DIR" "$NS"
+    printf -- '-mkdir %s\n' "$HISTORY_PARENT"
+    printf 'mkdir "%s"\n' "$stage_dir"
+    printf 'put "%s" "%s"\n' "$owner_tmp" "$stage_owner"
+    printf -- '-chmod 600 "%s"\n' "$stage_owner"
+  } > "$BATCH"
+  if ! run_sftp "$BATCH" 2>"$ERR_TMP"; then
+    lreason=$(cat "$ERR_TMP" 2>/dev/null || true)
+    rm -f "$BATCH" "$owner_tmp" "$ERR_TMP"; BATCH=''; ERR_TMP=''
+    _cleanup_lock_stage
+    die 5 "could not stage SFTP publish lock $HISTORY_LOCK_DIR${lreason:+: $lreason}"
+  fi
+  rm -f "$BATCH" "$owner_tmp"; BATCH=''
+
+  b=$(mktemp)
+  printf 'rename "%s" "%s"\n' "$stage_dir" "$HISTORY_LOCK_DIR" > "$b"
+  if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>"$ERR_TMP"; then
+    rm -f "$b" "$ERR_TMP"; ERR_TMP=''
+    LOCK_LAST_RENEW="$now"
+    HISTORY_LOCK_HELD=1
+    return 0
+  fi
+  rm -f "$b"
+
+  ls_out=$(mktemp)
+  if ! _sftp_list_dir "$HISTORY_LOCK_DIR" "$ls_out"; then
+    rm -f "$ls_out"
+    b=$(mktemp)
+    printf 'rename "%s" "%s"\n' "$stage_dir" "$HISTORY_LOCK_DIR" > "$b"
+    if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1; then
+      rm -f "$b" "$ERR_TMP"; ERR_TMP=''
+      LOCK_LAST_RENEW="$now"
+      HISTORY_LOCK_HELD=1
+      return 0
+    fi
+    lreason=$(cat "$ERR_TMP" 2>/dev/null || true)
+    rm -f "$b" "$ERR_TMP"; ERR_TMP=''
+    _cleanup_lock_stage
+    die 5 "concurrent publish lock held or could not create $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}"
+  fi
+
+  now_check=$(date -u +%s)
+  if [ -s "$ls_out" ]; then
+    while IFS= read -r entry; do
+      [ -n "$entry" ] || continue
+      if ! [[ "$entry" =~ ^owner\.[A-Za-z0-9._-]{1,64}$ ]] && [ "$entry" != "nonce" ]; then
+        rm -f "$ls_out" "$ERR_TMP"; ERR_TMP=''
+        _cleanup_lock_stage
+        die 5 "concurrent publish lock held (unknown entry) on $HISTORY_LOCK_DIR"
+      fi
+      lf=$(mktemp); b=$(mktemp)
+      printf 'get "%s/%s" "%s"\n' "$HISTORY_LOCK_DIR" "$entry" "$lf" > "$b"
+      if ! _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1 || [ ! -s "$lf" ]; then
+        rm -f "$lf" "$b"
+        continue
+      fi
+      rm -f "$b"
+      held_raw=$(tr -d '\r\n' < "$lf" 2>/dev/null || true)
+      rm -f "$lf"
+      head=${held_raw%%:*}
+      if ! [[ "$head" =~ ^[0-9]+$ ]] || [ "$((now_check - head))" -le "$LOCK_STALE_SECS" ]; then
+        rm -f "$ls_out" "$ERR_TMP"; ERR_TMP=''
+        _cleanup_lock_stage
+        die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly"
+      fi
+      stale_entries+=("$entry")
+    done < "$ls_out"
+    rm -f "$ls_out"
+    for entry in "${stale_entries[@]+"${stale_entries[@]}"}"; do
+      b=$(mktemp)
+      printf 'rm "%s/%s"\n' "$HISTORY_LOCK_DIR" "$entry" > "$b"
+      if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1; then
+        removed_any=1
+      fi
+      rm -f "$b"
+    done
+    if [ "$removed_any" -ne 1 ]; then
+      rm -f "$ERR_TMP"; ERR_TMP=''
+      _cleanup_lock_stage
+      die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly"
+    fi
+  else
+    rm -f "$ls_out"
+  fi
+
+  b=$(mktemp)
+  printf 'rmdir "%s"\n' "$HISTORY_LOCK_DIR" > "$b"
+  if ! _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1; then
+    rm -f "$b" "$ERR_TMP"; ERR_TMP=''
+    _cleanup_lock_stage
+    die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly"
+  fi
+  rm -f "$b"
+
+  b=$(mktemp)
+  printf 'rename "%s" "%s"\n' "$stage_dir" "$HISTORY_LOCK_DIR" > "$b"
+  if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1; then
+    rm -f "$b" "$ERR_TMP"; ERR_TMP=''
+    LOCK_LAST_RENEW="$now"
+    HISTORY_LOCK_HELD=1
+    return 0
+  fi
+  lreason=$(cat "$ERR_TMP" 2>/dev/null || true)
+  rm -f "$b" "$ERR_TMP"; ERR_TMP=''
+  _cleanup_lock_stage
+  die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}"
+}
+
+renew_history_lock() {
+  if [ "${STORAGE_DRIVER:-}" = "s3" ]; then
+    return 0
+  fi
+  if [ "$HISTORY_LOCK_HELD" -ne 1 ] || [ -z "$HISTORY_LOCK_DIR" ] || [ -z "$LOCK_TOKEN" ]; then
+    die 5 "SFTP publish lock lost before upload"
+  fi
+  local now max_age owner_name owner_path ls_out held_raw head upd b post_out rc=0 out_epoch=''
+  now=$(date -u +%s)
+  max_age=$((LOCK_STALE_SECS - LOCK_RENEW_MARGIN_SECS))
+  if [ "$USE_PY" = 1 ]; then
+    ERR_TMP=$(mktemp)
+    out_epoch=$(_timeout 30 "$PY" "$HELPER" renew_lock "$HISTORY_LOCK_DIR" "$LOCK_TOKEN" "$LOCK_LAST_RENEW" 2>"$ERR_TMP") || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+      HISTORY_LOCK_HELD=0
+      die 5 "SFTP publish lock lost before upload${lreason:+: $lreason}"
+    fi
+    rm -f "$ERR_TMP"; ERR_TMP=''
+    out_epoch=$(printf '%s\n' "$out_epoch" | tail -n1 | tr -d ' \r\n')
+    [[ "$out_epoch" =~ ^[0-9]+$ ]] && LOCK_LAST_RENEW="$out_epoch" || LOCK_LAST_RENEW="$now"
+    return 0
+  fi
+  if [ "$LOCK_LAST_RENEW" -gt 0 ] && [ "$((now - LOCK_LAST_RENEW))" -ge "$max_age" ]; then
+    die 5 "SFTP publish lock lease expired locally before upload"
+  fi
+  owner_name="owner.${LOCK_TOKEN}"
+  owner_path="${HISTORY_LOCK_DIR}/${owner_name}"
+  ls_out=$(mktemp)
+  if ! _sftp_list_dir "$HISTORY_LOCK_DIR" "$ls_out" || [ "$(cat "$ls_out")" != "$owner_name" ]; then
+    rm -f "$ls_out"
+    die 5 "SFTP publish lock lost before upload on $HISTORY_LOCK_DIR"
+  fi
+  rm -f "$ls_out"
+  upd=$(mktemp); b=$(mktemp)
+  printf 'get "%s" "%s"\n' "$owner_path" "$upd" > "$b"
+  if ! _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1 || [ ! -s "$upd" ]; then
+    rm -f "$upd" "$b"
+    die 5 "SFTP publish lock lost before upload on $HISTORY_LOCK_DIR"
+  fi
+  held_raw=$(tr -d '\r\n' < "$upd" 2>/dev/null || true)
+  head=${held_raw%%:*}
+  if ! [[ "$head" =~ ^[0-9]+$ ]] || [ "$((now - head))" -ge "$max_age" ]; then
+    rm -f "$upd" "$b"
+    die 5 "SFTP publish lock lease expired before upload on $HISTORY_LOCK_DIR"
+  fi
+  printf '%010d:%s\n' "$now" "$LOCK_TOKEN" > "$upd"
+  {
+    printf 'ls -1 "%s"\n' "$owner_path"
+    printf 'put "%s" "%s"\n' "$upd" "$owner_path"
+  } > "$b"
+  if ! _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1; then
+    rm -f "$upd" "$b"
+    die 5 "SFTP publish lock lost during renewal on $HISTORY_LOCK_DIR"
+  fi
+  rm -f "$upd" "$b"
+  post_out=$(mktemp)
+  if ! _sftp_list_dir "$HISTORY_LOCK_DIR" "$post_out" || [ "$(cat "$post_out")" != "$owner_name" ]; then
+    rm -f "$post_out"
+    b=$(mktemp); printf -- '-rm "%s"\n' "$owner_path" > "$b"
+    _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1 || true
+    rm -f "$b"
+    HISTORY_LOCK_HELD=0
+    die 5 "SFTP publish lock lost (replaced during renewal) on $HISTORY_LOCK_DIR"
+  fi
+  rm -f "$post_out"
+  LOCK_LAST_RENEW="$now"
+}
+
 release_history_lock() {
-  if [ "$HISTORY_LOCK_HELD" -ne 1 ] || [ -z "$HISTORY_LOCK_DIR" ]; then
+  if [ "$HISTORY_LOCK_HELD" -ne 1 ] || [ -z "$HISTORY_LOCK_DIR" ] || [ -z "$LOCK_TOKEN" ]; then
     return 0
   fi
   HISTORY_LOCK_HELD=0
@@ -203,26 +458,19 @@ release_history_lock() {
     return 0
   fi
   if [ "${USE_PY:-0}" = 1 ]; then
-    _timeout 30 "$PY" "$HELPER" release_lock "$HISTORY_LOCK_DIR" "$LOCK_NONCE" >/dev/null 2>&1 || true
+    _timeout 30 "$PY" "$HELPER" release_lock "$HISTORY_LOCK_DIR" "$LOCK_TOKEN" >/dev/null 2>&1 || true
   else
-    local rb nf held
-    nf=$(mktemp 2>/dev/null || true)
+    local rb
     rb=$(mktemp 2>/dev/null || true)
-    if [ -n "$nf" ] && [ -n "$rb" ]; then
-      printf 'get "%s/nonce" "%s"\n' "$HISTORY_LOCK_DIR" "$nf" > "$rb"
-      if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$rb" "$DEST" >/dev/null 2>&1 && [ -f "$nf" ]; then
-        held=$(tr -d '\r\n' < "$nf" 2>/dev/null || true)
-        if [ "$held" = "$LOCK_NONCE" ]; then
-          {
-            printf -- '-rm "%s/nonce"\n' "$HISTORY_LOCK_DIR"
-            printf -- '-rmdir "%s"\n' "$HISTORY_LOCK_DIR"
-          } > "$rb"
-          _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$rb" "$DEST" >/dev/null 2>&1 || true
-        fi
-      fi
+    if [ -n "$rb" ]; then
+      # Remove ONLY our owner file; POSIX rmdir refuses non-empty dirs owned by another writer.
+      {
+        printf -- '-rm "%s/owner.%s"\n' "$HISTORY_LOCK_DIR" "$LOCK_TOKEN"
+        printf -- '-rmdir "%s"\n' "$HISTORY_LOCK_DIR"
+      } > "$rb"
+      _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$rb" "$DEST" >/dev/null 2>&1 || true
+      rm -f "$rb"
     fi
-    [ -n "$nf" ] && rm -f "$nf"
-    [ -n "$rb" ] && rm -f "$rb"
   fi
 }
 cleanup() {
@@ -565,12 +813,49 @@ URL="$PUBLIC_BASE_URL/$NS/$VIS/$SLUG/"
 # else (e.g. a bare 404 from an unprotected origin, DNS failure) is
 # inconclusive: an unprotected origin would start serving content right after
 # this publish, so an unproven gate refuses publication.
-is_gated_http_response() { # <http_code> <headers_file> -> 0 gated | 1 exposed(200) | 2 inconclusive
-  local code=$1 hdr_file=$2
+is_cf_access_redirect() { # <headers_file> <target_url> -> 0 valid Cloudflare Access redirect | 1 otherwise
+  local hdr_file=$1 target_url=$2
+  "$PY" - "$hdr_file" "$target_url" <<'PYEOF'
+import re, sys, urllib.parse
+CF_ACCESS_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.cloudflareaccess\.com$"
+)
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+    headers_txt = fh.read()
+target_url = sys.argv[2]
+locs = re.findall(r"^location:[ \t]*([^\r\n]*)", headers_txt, flags=re.IGNORECASE | re.MULTILINE)
+if len(locs) != 1:
+    raise SystemExit(1)
+loc = locs[0].strip()
+if not loc or "\\" in loc or any(ch.isspace() or ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in loc):
+    raise SystemExit(1)
+if loc.startswith("/") and not loc.startswith("//"):
+    raise SystemExit(0 if loc.startswith("/cdn-cgi/access/") else 1)
+try:
+    parsed = urllib.parse.urlsplit(loc)
+    target = urllib.parse.urlsplit(target_url)
+except ValueError:
+    raise SystemExit(1)
+if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None:
+    raise SystemExit(1)
+host = (parsed.hostname or "").lower()
+port = parsed.port or 443
+if not host or not parsed.path.startswith("/cdn-cgi/access/"):
+    raise SystemExit(1)
+if port == 443 and CF_ACCESS_HOST_RE.fullmatch(host):
+    raise SystemExit(0)
+target_host = (target.hostname or "").lower()
+target_port = target.port or (443 if target.scheme.lower() == "https" else 80)
+raise SystemExit(0 if (target_host and host == target_host and port == target_port) else 1)
+PYEOF
+}
+
+is_gated_http_response() { # <http_code> <headers_file> <target_url> -> 0 gated | 1 exposed(200) | 2 inconclusive
+  local code=$1 hdr_file=$2 target_url=$3
   case "$code" in
     401|403) return 0 ;;
     301|302|303|307|308)
-      if grep -qiE '^location:.*(cloudflareaccess\.com|/cdn-cgi/access/)' "$hdr_file"; then
+      if is_cf_access_redirect "$hdr_file" "$target_url"; then
         return 0
       fi
       return 2
@@ -585,7 +870,7 @@ if [ "$MODE" = publish ] && [ "$VIS" = private ] && [ "$DRY" = 0 ]; then
     pre_hdr=$(mktemp); pre_out=$(mktemp); pre_rc=0
     pre_status=$(_timeout 45 curl -q -sS -o "$pre_out" -D "$pre_hdr" -w '%{http_code}' --max-time 40 "$URL" 2>/dev/null) || pre_rc=$?
     gate_rc=0
-    is_gated_http_response "${pre_status:-}" "$pre_hdr" || gate_rc=$?
+    is_gated_http_response "${pre_status:-}" "$pre_hdr" "$URL" || gate_rc=$?
     rm -f "$pre_hdr" "$pre_out"
     case "$gate_rc" in
       0) err "pre-flight: /$PROJECT/private/ is Access-gated (HTTP $pre_status from the anonymous probe)" ;;
@@ -597,7 +882,7 @@ if [ "$MODE" = publish ] && [ "$VIS" = private ] && [ "$DRY" = 0 ]; then
   pre_h_hdr=$(mktemp); pre_h_out=$(mktemp); pre_h_rc=0
   pre_h_status=$(_timeout 45 curl -q -sS -o "$pre_h_out" -D "$pre_h_hdr" -w '%{http_code}' --max-time 40 "$pre_h_url" 2>/dev/null) || pre_h_rc=$?
   h_gate_rc=0
-  is_gated_http_response "${pre_h_status:-}" "$pre_h_hdr" || h_gate_rc=$?
+  is_gated_http_response "${pre_h_status:-}" "$pre_h_hdr" "$pre_h_url" || h_gate_rc=$?
   rm -f "$pre_h_hdr" "$pre_h_out"
   case "$h_gate_rc" in
     0) err "pre-flight: /_history/$NS/$VIS/ is blocked/Access-gated (HTTP $pre_h_status from the anonymous probe)" ;;
@@ -742,99 +1027,10 @@ fi
 
 # ---------- sync remote history bundle + compute next version ----------
 # For SFTP backends, serialize the entire read-modify-write sequence with an
-# atomic per-slug mkdir lock so concurrent publishers cannot overwrite each other.
+# atomic stage-and-rename owner.<token> lock + lease renewal so concurrent
+# publishers cannot overwrite each other or delete another owner's lock.
 if [ "$STORAGE_DRIVER" != "s3" ]; then
-  HISTORY_LOCK_DIR="$HISTORY_PARENT/${SLUG}.lock"
-  LOCK_NOW=$(date -u +%s)
-  LOCK_NONCE="${LOCK_NOW}:$$.${RANDOM}"
-  LOCK_STALE_SECS=300
-  lock_rc=0
-  ERR_TMP=$(mktemp)
-  if [ "$USE_PY" = 1 ]; then
-    _timeout 30 "$PY" "$HELPER" acquire_lock "$HISTORY_LOCK_DIR" "$LOCK_NONCE" 2>"$ERR_TMP" || lock_rc=$?
-    if [ "$lock_rc" -eq 5 ]; then
-      lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
-      die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}"
-    elif [ "$lock_rc" -ne 0 ]; then
-      lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
-      die 5 "could not acquire SFTP publish lock $HISTORY_LOCK_DIR (exit $lock_rc${lreason:+: $lreason})"
-    fi
-    HISTORY_LOCK_HELD=1
-    rm -f "$ERR_TMP"; ERR_TMP=''
-  else
-    BATCH=$(mktemp)
-    {
-      printf -- '-mkdir %s/_history\n' "$REMOTE_DIR"
-      printf -- '-mkdir %s/_history/%s\n' "$REMOTE_DIR" "$NS"
-      printf -- '-mkdir %s\n' "$HISTORY_PARENT"
-      printf 'mkdir "%s"\n' "$HISTORY_LOCK_DIR"
-    } > "$BATCH"
-    if ! run_sftp "$BATCH" 2>"$ERR_TMP"; then
-      rm -f "$BATCH"; BATCH=''
-      # Check whether an existing lock's lease has expired (>300s) before failing closed.
-      reclaimed=0
-      STALE_NF=$(mktemp)
-      BATCH=$(mktemp)
-      printf 'get "%s/nonce" "%s"\n' "$HISTORY_LOCK_DIR" "$STALE_NF" > "$BATCH"
-      if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$BATCH" "$DEST" >/dev/null 2>&1 && [ -s "$STALE_NF" ]; then
-        stale_raw=$(tr -d '\r\n' < "$STALE_NF" 2>/dev/null || true)
-        stale_epoch=${stale_raw%%:*}
-        if [[ "$stale_epoch" =~ ^[0-9]+$ ]] && [ "$((LOCK_NOW - stale_epoch))" -gt "$LOCK_STALE_SECS" ]; then
-          RECLAIM_DIR="${HISTORY_LOCK_DIR}.reclaim"
-          BATCH2=$(mktemp)
-          printf 'mkdir "%s"\n' "$RECLAIM_DIR" > "$BATCH2"
-          if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$BATCH2" "$DEST" >/dev/null 2>&1; then
-            RECHECK_NF=$(mktemp)
-            BATCH3=$(mktemp)
-            printf 'get "%s/nonce" "%s"\n' "$HISTORY_LOCK_DIR" "$RECHECK_NF" > "$BATCH3"
-            if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$BATCH3" "$DEST" >/dev/null 2>&1 && [ -s "$RECHECK_NF" ]; then
-              recheck_raw=$(tr -d '\r\n' < "$RECHECK_NF" 2>/dev/null || true)
-              if [ "$recheck_raw" = "$stale_raw" ]; then
-                SWP_B=$(mktemp)
-                {
-                  printf -- '-rm "%s/nonce"\n' "$HISTORY_LOCK_DIR"
-                  printf -- '-rmdir "%s"\n' "$HISTORY_LOCK_DIR"
-                  printf 'mkdir "%s"\n' "$HISTORY_LOCK_DIR"
-                } > "$SWP_B"
-                if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$SWP_B" "$DEST" >/dev/null 2>&1; then
-                  reclaimed=1
-                fi
-                rm -f "$SWP_B"
-              fi
-            fi
-            rm -f "$RECHECK_NF" "$BATCH3"
-            REL_REC=$(mktemp)
-            printf -- '-rmdir "%s"\n' "$RECLAIM_DIR" > "$REL_REC"
-            _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$REL_REC" "$DEST" >/dev/null 2>&1 || true
-            rm -f "$REL_REC"
-          fi
-          rm -f "$BATCH2"
-        fi
-      fi
-      rm -f "$STALE_NF" "$BATCH"; BATCH=''
-      if [ "$reclaimed" -ne 1 ]; then
-        lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
-        die 5 "concurrent publish lock held or could not create $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}"
-      fi
-    fi
-    rm -f "$BATCH" "$ERR_TMP"; BATCH=''; ERR_TMP=''
-    HISTORY_LOCK_HELD=1
-    NONCE_TMP=$(mktemp)
-    printf '%s\n' "$LOCK_NONCE" > "$NONCE_TMP"
-    BATCH=$(mktemp)
-    printf 'put "%s" "%s/nonce"\n' "$NONCE_TMP" "$HISTORY_LOCK_DIR" > "$BATCH"
-    if ! run_sftp "$BATCH" >/dev/null 2>&1; then
-      rm -f "$BATCH" "$NONCE_TMP"; BATCH=''
-      # Best-effort remove only the directory we just created (no foreign nonce written).
-      RB_FAIL=$(mktemp)
-      printf -- '-rmdir "%s"\n' "$HISTORY_LOCK_DIR" > "$RB_FAIL"
-      _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$RB_FAIL" "$DEST" >/dev/null 2>&1 || true
-      rm -f "$RB_FAIL"
-      HISTORY_LOCK_HELD=0
-      die 5 "could not record SFTP publish lock nonce for $HISTORY_LOCK_DIR"
-    fi
-    rm -f "$BATCH" "$NONCE_TMP"; BATCH=''
-  fi
+  acquire_history_lock
 fi
 
 REMOTE_BUNDLE_EXISTS=0
@@ -1262,9 +1458,12 @@ if [ "$STORAGE_DRIVER" = "s3" ]; then
   fi
   rm -f "$ERR_TMP"; ERR_TMP=''
 elif [ "$USE_PY" = 1 ]; then
+  renew_history_lock
   _timeout 120 "$PY" "$HELPER" upload_file "$LOCAL_BUNDLE_TMP" "$HISTORY_RKEY" >&2 || die 5 "sftp history bundle upload failed for $HISTORY_RKEY"
+  renew_history_lock
   _timeout 120 "$PY" "$HELPER" upload "$STAMPED" "$RPATH" "-" >&2 || die 5 "sftp upload failed for $RPATH"
 else
+  renew_history_lock
   swap_tag="$$.${RANDOM}"
   TMP_REMOTE="${HISTORY_RKEY}.tmp.${swap_tag}"
   BAK_REMOTE="${HISTORY_RKEY}.bak.${swap_tag}"
@@ -1349,6 +1548,7 @@ else
     rm -f "$BAK_RM_BATCH"
   fi
 
+  renew_history_lock
   BATCH=$(mktemp)
   {
     printf -- '-mkdir %s/%s\n'    "$REMOTE_DIR" "$NS"
@@ -1387,7 +1587,7 @@ verify_url() {
   code=$(printf '%s' "$cfg" | _timeout 30 curl -q -sS -K - -o "$body" -D "$hdr" -w '%{http_code}' "${target}?cb=$$") \
     || { rm -f "$body" "$hdr"; return 1; }
   if [ "$code" != 200 ]; then
-    if [ "$code" = 302 ] && grep -qiE '^location:.*(cloudflareaccess\.com|/cdn-cgi/access/)' "$hdr"; then
+    if [ "$code" = 302 ] && is_cf_access_redirect "$hdr" "$target"; then
       rm -f "$body" "$hdr"; return 2
     fi
     if [ "$code" = 401 ] || [ "$code" = 403 ]; then
@@ -1466,7 +1666,7 @@ probe_history_blocked() {
     if [ -n "$PROJECT" ]; then err "  $0 --delete $SLUG --project $PROJECT"; else err "  $0 --delete $SLUG --tool $TOOL"; fi
     return 7
   fi
-  if [ "$code" = 302 ] && grep -qiE '^location:.*(cloudflareaccess\.com|/cdn-cgi/access/)' "$hdr"; then
+  if [ "$code" = 302 ] && is_cf_access_redirect "$hdr" "$target"; then
     rm -f "$body" "$hdr"; return 0
   fi
   if [ "$code" = 401 ] || [ "$code" = 403 ] || [ "$code" = 404 ]; then
