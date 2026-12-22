@@ -113,7 +113,30 @@ Then `artifact_sftp.setup` reports `auth: password` / `profile: legacy` again. L
 
 ---
 
-## 8. Open owner decisions
+## 8. Migrating existing SFTP artifacts to R2 (owner terminal)
+
+After Stage D proves the R2 profile works, copy existing SFTP artifacts (compacting any legacy `--<v>--<ts>.html` snapshots into a single SHA-256-verified `_history/<dst>/<vis>/<slug>.bundle`) using the owner-side CLI:
+
+```bash
+# 1. Dry-run preview (zero writes)
+uv run python tools/migrate_sftp_to_r2.py \
+  --source-config ~/.config/artifact-sftp/config.bak-<stamp>.XXXXXX \
+  --target-config ~/.config/artifact-sftp/config \
+  --target-project <project-id> \
+  --dry-run
+
+# 2. Migrate + verify SHA-256 read-back (keeps SFTP source intact)
+uv run python tools/migrate_sftp_to_r2.py \
+  --source-config ~/.config/artifact-sftp/config.bak-<stamp>.XXXXXX \
+  --target-config ~/.config/artifact-sftp/config \
+  --target-project <project-id>
+```
+
+Use `--namespace-map codex=proj-a,openclaw=proj-b` when splitting legacy tool roots into separate v1 project ids, `--project-path <dir>` to mirror `index.html` + `history.bundle` locally, and add `--delete-source` only after confirming the R2 URLs serve cleanly.
+
+---
+
+## 9. Open owner decisions
 
 - Access policy audience for the new app (mirror the existing one, or tighten to a named group).
 - Whether to keep `openclaw` as `DEFAULT_TOOL` (provenance only in v1).

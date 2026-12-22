@@ -287,6 +287,18 @@ For vulnerability reports, follow [SECURITY.md](SECURITY.md).
 
 ## Maintainer development
 
+Owner-side SFTP → Cloudflare R2 migration (never invoked by AI agents; compacts legacy snapshots
+into SHA-256-verified `_history/<dst>/<vis>/<slug>.bundle` and verifies R2 read-back before any
+optional `--delete-source`):
+
+```bash
+uv run python tools/migrate_sftp_to_r2.py \
+  --source-config ~/.config/artifact-sftp/config.bak-<stamp> \
+  --target-config ~/.config/artifact-sftp/config \
+  --target-project <project-id> \
+  --dry-run
+```
+
 The following are maintainer-only implementation regressions, not AI-agent operational
 fallbacks. The test suites are offline: they replace SFTP and HTTP clients with throwaway mocks
 and never read the real local configuration.
