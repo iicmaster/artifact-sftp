@@ -1,6 +1,6 @@
 ---
 name: show-me
-description: "Explain any topic with 3 mandatory pillars (Visual Diagram, Plain Language, Checkable Sources) across 4 adjustable depths (ELI5, ELI10, ELI15, Expert; default: ELI5) based on eli5.cc. Produces an audited, standalone HTML artifact published via artifact_sftp.publish (Option 4 inline SVG/lightbox) with executive chat summary, unless publishing is opted out via --inline or --no-publish. Use when the user asks what something does, how a change moves through the system, says show me / draw it / eli5 / วาดให้ดู / อธิบายแบบง่ายๆ, or passes --depth eli5|eli10|eli15|expert."
+description: "Explain any topic with 3 mandatory pillars (Visual Diagram, Plain Language, Checkable Sources) across 4 adjustable depths (ELI5, ELI10, ELI15, Expert; default: ELI5) based on eli5.cc. Produces an audited, standalone HTML artifact published via artifact_sftp_publish (Option 4 inline SVG/lightbox) with executive chat summary, unless publishing is opted out via --inline or --no-publish. Use when the user asks what something does, how a change moves through the system, says show me / draw it / eli5 / วาดให้ดู / อธิบายแบบง่ายๆ, or passes --depth eli5|eli10|eli15|expert."
 ---
 
 # Show Me
@@ -11,7 +11,7 @@ Explain any system, change, workflow, architecture, or codebase topic visually w
 
 ## 1. The 3 Mandatory Pillars (The Triad of Trust)
 
-Adapted from the official **ELI5** answer engine (<https://eli5.cc/>, <https://eli5.cc/how-it-works>). Every `show-me` output delivers an **audited HTML artifact published via `artifact_sftp.publish`** accompanied by an **executive chat summary** (unless invoked with `--inline` or `--no-publish`), and **MUST satisfy all three pillars simultaneously**:
+Adapted from the official **ELI5** answer engine (<https://eli5.cc/>, <https://eli5.cc/how-it-works>). Every `show-me` output delivers an **audited HTML artifact published via `artifact_sftp_publish`** accompanied by an **executive chat summary** (unless invoked with `--inline` or `--no-publish`), and **MUST satisfy all three pillars simultaneously**:
 
 ```text
        ┌────────────────────────────────────────────────────────┐
@@ -36,7 +36,7 @@ Adapted from the official **ELI5** answer engine (<https://eli5.cc/>, <https://e
 2. **✍️ PLAIN LANGUAGE (ภาษาธรรมชาติ กระชับ เข้าใจง่าย):**
    - Explain with human, punchy, anti-slop prose.
    - **Analogy Sits Beside Real Name:** Everyday comparisons sit *beside* real technical names; they never replace them.
-     - ✅ `artifact_sftp.publish` ทำหน้าที่เหมือนบุรุษไปรษณีย์ — รับของ ส่ง แล้วยืนยันว่าถึงมือ
+     - ✅ `artifact_sftp_publish` ทำหน้าที่เหมือนบุรุษไปรษณีย์ — รับของ ส่ง แล้วยืนยันว่าถึงมือ
      - ❌ บุรุษไปรษณีย์รับไฟล์ไปส่งให้ตู้ปลายทาง
 3. **🔗 CHECKABLE SOURCES / THE RECEIPTS (แหล่งอ้างอิงที่คลิกตรวจได้จริง):**
    - The answer must provide an inspectable evidence trail. Include exact clickable markdown links with line ranges to real source files (e.g. [`server.py:L35-L48`](file:///Users/ngs/agent-skills/plugins/artifact-sftp/src/artifact_sftp_mcp/server.py#L35-L48)), configuration keys, commit hashes, or official RFC/spec references.
@@ -95,7 +95,7 @@ on(publish)
 
 Runtime control flow — **Call Tree**:
 ```text
-artifact_sftp.publish
+artifact_sftp_publish
   readiness check          # resolved against a real interpreter
   stamp + upload over SFTP
   archive + read-back
@@ -147,20 +147,20 @@ fi
 ## 5. Deliverable Contract & Execution Modes
 
 ### A. Execution Modes & Opt-Out Routing
-- **Standard Run (Default):** Every standard invocation of `show-me` (including `/show-me` slash commands) **MUST produce a focused, standalone HTML artifact**, pass the mandatory `artifact-audit` pre-flight gate, and publish via `artifact_sftp.publish`.
+- **Standard Run (Default):** Every standard invocation of `show-me` (including `/show-me` slash commands) **MUST produce a focused, standalone HTML artifact**, pass the mandatory `artifact-audit` pre-flight gate, and publish via `artifact_sftp_publish`.
 - **`--inline` Mode (Chat-Only Opt-Out):** Explicitly exempt from the HTML artifact workflow. Bypasses standalone HTML file generation, auditing, and publishing entirely. Delivers the complete visual representation, explanation, and checkable source links directly in chat.
 - **`--no-publish` Mode (Local-First Opt-Out):** Generates and audits the local standalone HTML artifact under `docs/<slug>.html`, but skips remote publishing and reports the generated local file path.
 
 ### B. Invariants & Safety Boundaries
-1. **Audit Conditioning:** For publishing runs, `artifact_sftp.publish` is **mandatory only after achieving 🟢 PASS or an approved 🟡 WARN**. If `artifact-audit` returns 🔴 **BLOCK**, the agent **MUST HALT** and never publish the artifact. The agent must route to the corresponding remediation skill, repair the underlying defect, and re-run the audit. Never bypass the audit gate to satisfy publishing.
-2. **MCP Availability Exception:** For publishing runs, if `artifact_sftp.*` MCP tools are unavailable, stop immediately and report `artifact_sftp MCP is not available`. An agent MUST NOT substitute shell commands, direct SFTP, or internal script execution (strictly enforce `AGENTS.md`). Invocations with `--inline` or `--no-publish` do not require MCP publishing tools and proceed without stopping.
+1. **Audit Conditioning:** For publishing runs, `artifact_sftp_publish` is **mandatory only after achieving 🟢 PASS or an approved 🟡 WARN**. If `artifact-audit` returns 🔴 **BLOCK**, the agent **MUST HALT** and never publish the artifact. The agent must route to the corresponding remediation skill, repair the underlying defect, and re-run the audit. Never bypass the audit gate to satisfy publishing.
+2. **MCP Availability Exception:** For publishing runs, if `artifact_sftp_*` MCP tools are unavailable, stop immediately and report `artifact_sftp MCP is not available`. An agent MUST NOT substitute shell commands, direct SFTP, or internal script execution (strictly enforce `AGENTS.md`). Invocations with `--inline` or `--no-publish` do not require MCP publishing tools and proceed without stopping.
 
 ### C. HTML Artifact Workflow (Default & `--no-publish`)
 1. **Write one focused, standalone HTML page** into the selected absolute `project_path` (e.g. `docs/<slug>.html`) — inline CSS, JavaScript and assets, responsive layout, large visuals, and clean text matching the chosen depth tier. Include a visible **Depth Badge** (e.g. `🎯 Level: ELI5` or `🎯 Level: Expert`).
 2. **Published rich-diagram contract:** Rich diagrams MUST follow **Option 4 (Static Sanitized Inline SVG Delivery)**: static, sanitized, responsive inline SVG. Overview fits 100% container (`max-width: 100%; overflow: hidden;` no horizontal scroll). Provide the 100% borderless fullscreen **Viewport Lightbox / Expand Detail** modal with Pan & Zoom transform when appropriate.
 3. **Run the `artifact-audit` pre-flight gate. Every time. There is no exception:**
    - 🟢 **PASS & private:**
-     - **For publishing runs:** Ensure setup readiness via `artifact_sftp.status(verify_connection=true)` first (if not already verified in this session). If `ready: true`, call `artifact_sftp.publish` immediately (pre-authorized). If `ready: false`, call `artifact_sftp.setup(verify_connection=true)` to obtain the structured setup boundary, report the missing prerequisites to the user, and stop without publishing (per `skills/artifact-sftp/SKILL.md`).
+     - **For publishing runs:** Ensure setup readiness via `artifact_sftp_status(verify_connection=true)` first (if not already verified in this session). If `ready: true`, call `artifact_sftp_publish` immediately (pre-authorized). If `ready: false`, call `artifact_sftp_setup(verify_connection=true)` to obtain the structured setup boundary, report the missing prerequisites to the user, and stop without publishing (per `skills/artifact-sftp/SKILL.md`).
      - **For `--no-publish` runs:** Skip remote publishing and proceed directly to reporting the generated local artifact path.
    - 🟡 **WARN:**
      - **For publishing runs:** Present warnings for user confirmation before proceeding with setup verification and publishing.

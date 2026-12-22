@@ -24,7 +24,7 @@ set -euo pipefail
 umask 077
 
 if [ "${ARTIFACT_SFTP_MCP_CALL:-}" != '1' ]; then
-  printf '%s\n' 'ERROR: publish.sh is internal to Artifact SFTP MCP; AI agents must use artifact_sftp.publish.' >&2
+  printf '%s\n' 'ERROR: publish.sh is internal to Artifact SFTP MCP; AI agents must use artifact_sftp_publish.' >&2
   exit 10
 fi
 
@@ -43,6 +43,7 @@ CONFIG="$CONFIG/config"
 MANIFEST="$HOME/.config/artifact-sftp/published.list"
 SLUG_RE='^[a-z0-9][a-z0-9-]{0,62}$'
 MAX_BYTES=$((5 * 1024 * 1024))
+MAX_BUNDLE_BYTES=$((10 * 1024 * 1024))
 
 err() { printf '%s\n' "$*" >&2; }
 die() { local code=$1; shift; err "ERROR: $*"; exit "$code"; }
@@ -184,9 +185,297 @@ PREINJECT=''
 FONTED=''
 DEFOOTED=''
 LOCAL_INDEX_TMP=''
-LOCAL_SNAPSHOT_TMP=''
+LOCAL_BUNDLE_DIR=''
+LOCAL_BUNDLE_TMP=''
+REMOTE_BUNDLE_TMP=''
 LIVE_INDEX=''
+ERR_TMP=''
+MERGED_SEED_TMP=''
+HISTORY_LOCK_DIR=''
+LOCK_TOKEN=''
+LOCK_LAST_RENEW=0
+LOCK_STALE_SECS=300
+LOCK_RENEW_MARGIN_SECS=30
+HISTORY_LOCK_HELD=0
+
+_sftp_list_dir() { # <remote_dir> <out_entries_file> -> 0 ok | 1 error
+  local rdir=$1 out=$2 b raw
+  b=$(mktemp 2>/dev/null) || return 1
+  raw=$(mktemp 2>/dev/null) || { rm -f "$b"; return 1; }
+  printf 'ls -1 "%s"\n' "$rdir" > "$b"
+  if ! _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >"$raw" 2>/dev/null; then
+    rm -f "$b" "$raw"
+    return 1
+  fi
+  rm -f "$b"
+  "$PY" - "$raw" > "$out" <<'PYEOF'
+import os, sys
+seen = set()
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        s = line.strip()
+        if not s or s.startswith("sftp>") or s.startswith("ls "):
+            continue
+        name = os.path.basename(s.rstrip("/"))
+        if name and name not in (".", ".."):
+            seen.add(name)
+for name in sorted(seen):
+    print(name)
+PYEOF
+  local rc=$?
+  rm -f "$raw"
+  return "$rc"
+}
+
+acquire_history_lock() {
+  local now stage_dir owner_name stage_owner owner_tmp b ls_out entry lf held_raw head now_check stale_entries=() removed_any=0 del_suffix=''
+  [ "$MODE" = delete ] && del_suffix=' — nothing was deleted'
+  HISTORY_LOCK_DIR="$HISTORY_PARENT/${SLUG}.lock"
+  LOCK_TOKEN="$$.${RANDOM}.$(LC_ALL=C od -An -N6 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || printf '%s' "${RANDOM}")"
+  now=$(date -u +%s)
+  if [ "$USE_PY" = 1 ]; then
+    local lock_rc=0 out_epoch=''
+    ERR_TMP=$(mktemp)
+    out_epoch=$(_timeout 30 "$PY" "$HELPER" acquire_lock "$HISTORY_LOCK_DIR" "$LOCK_TOKEN" 2>"$ERR_TMP") || lock_rc=$?
+    if [ "$lock_rc" -eq 5 ]; then
+      lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+      die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}$del_suffix"
+    elif [ "$lock_rc" -ne 0 ]; then
+      lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+      die 5 "could not acquire SFTP publish lock $HISTORY_LOCK_DIR (exit $lock_rc${lreason:+: $lreason})$del_suffix"
+    fi
+    rm -f "$ERR_TMP"; ERR_TMP=''
+    out_epoch=$(printf '%s\n' "$out_epoch" | tail -n1 | tr -d ' \r\n')
+    [[ "$out_epoch" =~ ^[0-9]+$ ]] && LOCK_LAST_RENEW="$out_epoch" || LOCK_LAST_RENEW="$now"
+    HISTORY_LOCK_HELD=1
+    return 0
+  fi
+
+  stage_dir="${HISTORY_LOCK_DIR}.stage.${LOCK_TOKEN}"
+  owner_name="owner.${LOCK_TOKEN}"
+  stage_owner="${stage_dir}/${owner_name}"
+  _cleanup_lock_stage() {
+    local cb
+    cb=$(mktemp 2>/dev/null || true)
+    if [ -n "$cb" ]; then
+      {
+        printf -- '-rm "%s"\n' "$stage_owner"
+        printf -- '-rmdir "%s"\n' "$stage_dir"
+      } > "$cb"
+      _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$cb" "$DEST" >/dev/null 2>&1 || true
+      rm -f "$cb"
+    fi
+  }
+
+  owner_tmp=$(mktemp) || die 5 "could not stage SFTP publish lock owner file"
+  printf '%010d:%s\n' "$now" "$LOCK_TOKEN" > "$owner_tmp"
+  ERR_TMP=$(mktemp)
+  BATCH=$(mktemp)
+  {
+    printf -- '-mkdir %s/_history\n' "$REMOTE_DIR"
+    printf -- '-mkdir %s/_history/%s\n' "$REMOTE_DIR" "$NS"
+    printf -- '-mkdir %s\n' "$HISTORY_PARENT"
+    printf 'mkdir "%s"\n' "$stage_dir"
+    printf 'put "%s" "%s"\n' "$owner_tmp" "$stage_owner"
+    printf -- '-chmod 600 "%s"\n' "$stage_owner"
+  } > "$BATCH"
+  if ! run_sftp "$BATCH" 2>"$ERR_TMP"; then
+    lreason=$(cat "$ERR_TMP" 2>/dev/null || true)
+    rm -f "$BATCH" "$owner_tmp" "$ERR_TMP"; BATCH=''; ERR_TMP=''
+    _cleanup_lock_stage
+    die 5 "could not stage SFTP publish lock $HISTORY_LOCK_DIR${lreason:+: $lreason}$del_suffix"
+  fi
+  rm -f "$BATCH" "$owner_tmp"; BATCH=''
+
+  b=$(mktemp)
+  printf 'rename "%s" "%s"\n' "$stage_dir" "$HISTORY_LOCK_DIR" > "$b"
+  if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>"$ERR_TMP"; then
+    rm -f "$b" "$ERR_TMP"; ERR_TMP=''
+    LOCK_LAST_RENEW="$now"
+    HISTORY_LOCK_HELD=1
+    return 0
+  fi
+  rm -f "$b"
+
+  ls_out=$(mktemp)
+  if ! _sftp_list_dir "$HISTORY_LOCK_DIR" "$ls_out"; then
+    rm -f "$ls_out"
+    b=$(mktemp)
+    printf 'rename "%s" "%s"\n' "$stage_dir" "$HISTORY_LOCK_DIR" > "$b"
+    if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1; then
+      rm -f "$b" "$ERR_TMP"; ERR_TMP=''
+      LOCK_LAST_RENEW="$now"
+      HISTORY_LOCK_HELD=1
+      return 0
+    fi
+    lreason=$(cat "$ERR_TMP" 2>/dev/null || true)
+    rm -f "$b" "$ERR_TMP"; ERR_TMP=''
+    _cleanup_lock_stage
+    die 5 "concurrent publish lock held or could not create $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}$del_suffix"
+  fi
+
+  now_check=$(date -u +%s)
+  if [ -s "$ls_out" ]; then
+    while IFS= read -r entry; do
+      [ -n "$entry" ] || continue
+      if ! [[ "$entry" =~ ^owner\.[A-Za-z0-9._-]{1,64}$ ]] && [ "$entry" != "nonce" ]; then
+        rm -f "$ls_out" "$ERR_TMP"; ERR_TMP=''
+        _cleanup_lock_stage
+        die 5 "concurrent publish lock held (unknown entry) on $HISTORY_LOCK_DIR$del_suffix"
+      fi
+      lf=$(mktemp); b=$(mktemp)
+      printf 'get "%s/%s" "%s"\n' "$HISTORY_LOCK_DIR" "$entry" "$lf" > "$b"
+      if ! _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1 || [ ! -s "$lf" ]; then
+        rm -f "$lf" "$b"
+        continue
+      fi
+      rm -f "$b"
+      held_raw=$(tr -d '\r\n' < "$lf" 2>/dev/null || true)
+      rm -f "$lf"
+      head=${held_raw%%:*}
+      if ! [[ "$head" =~ ^[0-9]+$ ]] || [ "$((now_check - head))" -le "$LOCK_STALE_SECS" ]; then
+        rm -f "$ls_out" "$ERR_TMP"; ERR_TMP=''
+        _cleanup_lock_stage
+        die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly$del_suffix"
+      fi
+      stale_entries+=("$entry")
+    done < "$ls_out"
+    rm -f "$ls_out"
+    for entry in "${stale_entries[@]+"${stale_entries[@]}"}"; do
+      b=$(mktemp)
+      printf 'rm "%s/%s"\n' "$HISTORY_LOCK_DIR" "$entry" > "$b"
+      if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1; then
+        removed_any=1
+      fi
+      rm -f "$b"
+    done
+    if [ "$removed_any" -ne 1 ]; then
+      rm -f "$ERR_TMP"; ERR_TMP=''
+      _cleanup_lock_stage
+      die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly$del_suffix"
+    fi
+  else
+    rm -f "$ls_out"
+  fi
+
+  b=$(mktemp)
+  printf 'rmdir "%s"\n' "$HISTORY_LOCK_DIR" > "$b"
+  if ! _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1; then
+    rm -f "$b" "$ERR_TMP"; ERR_TMP=''
+    _cleanup_lock_stage
+    die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly$del_suffix"
+  fi
+  rm -f "$b"
+
+  b=$(mktemp)
+  printf 'rename "%s" "%s"\n' "$stage_dir" "$HISTORY_LOCK_DIR" > "$b"
+  if _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1; then
+    rm -f "$b" "$ERR_TMP"; ERR_TMP=''
+    LOCK_LAST_RENEW="$now"
+    HISTORY_LOCK_HELD=1
+    return 0
+  fi
+  lreason=$(cat "$ERR_TMP" 2>/dev/null || true)
+  rm -f "$b" "$ERR_TMP"; ERR_TMP=''
+  _cleanup_lock_stage
+  die 5 "concurrent publish lock held on $HISTORY_LOCK_DIR — retry shortly${lreason:+ ($lreason)}$del_suffix"
+}
+
+renew_history_lock() {
+  if [ "${STORAGE_DRIVER:-}" = "s3" ]; then
+    return 0
+  fi
+  if [ "$HISTORY_LOCK_HELD" -ne 1 ] || [ -z "$HISTORY_LOCK_DIR" ] || [ -z "$LOCK_TOKEN" ]; then
+    die 5 "SFTP publish lock lost before upload"
+  fi
+  local now max_age owner_name owner_path ls_out held_raw head upd b post_out rc=0 out_epoch=''
+  now=$(date -u +%s)
+  max_age=$((LOCK_STALE_SECS - LOCK_RENEW_MARGIN_SECS))
+  if [ "$USE_PY" = 1 ]; then
+    ERR_TMP=$(mktemp)
+    out_epoch=$(_timeout 30 "$PY" "$HELPER" renew_lock "$HISTORY_LOCK_DIR" "$LOCK_TOKEN" "$LOCK_LAST_RENEW" 2>"$ERR_TMP") || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      lreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+      HISTORY_LOCK_HELD=0
+      die 5 "SFTP publish lock lost before upload${lreason:+: $lreason}"
+    fi
+    rm -f "$ERR_TMP"; ERR_TMP=''
+    out_epoch=$(printf '%s\n' "$out_epoch" | tail -n1 | tr -d ' \r\n')
+    [[ "$out_epoch" =~ ^[0-9]+$ ]] && LOCK_LAST_RENEW="$out_epoch" || LOCK_LAST_RENEW="$now"
+    return 0
+  fi
+  if [ "$LOCK_LAST_RENEW" -gt 0 ] && [ "$((now - LOCK_LAST_RENEW))" -ge "$max_age" ]; then
+    die 5 "SFTP publish lock lease expired locally before upload"
+  fi
+  owner_name="owner.${LOCK_TOKEN}"
+  owner_path="${HISTORY_LOCK_DIR}/${owner_name}"
+  ls_out=$(mktemp)
+  if ! _sftp_list_dir "$HISTORY_LOCK_DIR" "$ls_out" || [ "$(cat "$ls_out")" != "$owner_name" ]; then
+    rm -f "$ls_out"
+    die 5 "SFTP publish lock lost before upload on $HISTORY_LOCK_DIR"
+  fi
+  rm -f "$ls_out"
+  upd=$(mktemp); b=$(mktemp)
+  printf 'get "%s" "%s"\n' "$owner_path" "$upd" > "$b"
+  if ! _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1 || [ ! -s "$upd" ]; then
+    rm -f "$upd" "$b"
+    die 5 "SFTP publish lock lost before upload on $HISTORY_LOCK_DIR"
+  fi
+  held_raw=$(tr -d '\r\n' < "$upd" 2>/dev/null || true)
+  head=${held_raw%%:*}
+  if ! [[ "$head" =~ ^[0-9]+$ ]] || [ "$((now - head))" -ge "$max_age" ]; then
+    rm -f "$upd" "$b"
+    die 5 "SFTP publish lock lease expired before upload on $HISTORY_LOCK_DIR"
+  fi
+  printf '%010d:%s\n' "$now" "$LOCK_TOKEN" > "$upd"
+  {
+    printf 'ls -1 "%s"\n' "$owner_path"
+    printf 'put "%s" "%s"\n' "$upd" "$owner_path"
+  } > "$b"
+  if ! _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1; then
+    rm -f "$upd" "$b"
+    die 5 "SFTP publish lock lost during renewal on $HISTORY_LOCK_DIR"
+  fi
+  rm -f "$upd" "$b"
+  post_out=$(mktemp)
+  if ! _sftp_list_dir "$HISTORY_LOCK_DIR" "$post_out" || [ "$(cat "$post_out")" != "$owner_name" ]; then
+    rm -f "$post_out"
+    b=$(mktemp); printf -- '-rm "%s"\n' "$owner_path" > "$b"
+    _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$b" "$DEST" >/dev/null 2>&1 || true
+    rm -f "$b"
+    HISTORY_LOCK_HELD=0
+    die 5 "SFTP publish lock lost (replaced during renewal) on $HISTORY_LOCK_DIR"
+  fi
+  rm -f "$post_out"
+  LOCK_LAST_RENEW="$now"
+}
+
+release_history_lock() {
+  if [ "$HISTORY_LOCK_HELD" -ne 1 ] || [ -z "$HISTORY_LOCK_DIR" ] || [ -z "$LOCK_TOKEN" ]; then
+    return 0
+  fi
+  HISTORY_LOCK_HELD=0
+  if [ "${STORAGE_DRIVER:-}" = "s3" ]; then
+    return 0
+  fi
+  if [ "${USE_PY:-0}" = 1 ]; then
+    _timeout 30 "$PY" "$HELPER" release_lock "$HISTORY_LOCK_DIR" "$LOCK_TOKEN" >/dev/null 2>&1 || true
+  else
+    local rb
+    rb=$(mktemp 2>/dev/null || true)
+    if [ -n "$rb" ]; then
+      # Remove ONLY our owner file; POSIX rmdir refuses non-empty dirs owned by another writer.
+      {
+        printf -- '-rm "%s/owner.%s"\n' "$HISTORY_LOCK_DIR" "$LOCK_TOKEN"
+        printf -- '-rmdir "%s"\n' "$HISTORY_LOCK_DIR"
+      } > "$rb"
+      _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$rb" "$DEST" >/dev/null 2>&1 || true
+      rm -f "$rb"
+    fi
+  fi
+}
 cleanup() {
+  release_history_lock
   if [ -n "$CLEANUP_KEY" ]; then rm -f "$CLEANUP_KEY"; fi
   if [ -n "$BATCH" ]; then rm -f "$BATCH"; fi
   if [ -n "$STAMPED" ]; then rm -f "$STAMPED"; fi
@@ -195,7 +484,11 @@ cleanup() {
   if [ -n "$DEFOOTED" ]; then rm -f "$DEFOOTED"; fi
   if [ -n "$LOCAL_INDEX_TMP" ]; then rm -f "$LOCAL_INDEX_TMP"; fi
   if [ -n "$LIVE_INDEX" ]; then rm -f "$LIVE_INDEX"; fi
-  if [ -n "$LOCAL_SNAPSHOT_TMP" ]; then rm -f "$LOCAL_SNAPSHOT_TMP"; fi
+  if [ -n "$LOCAL_BUNDLE_DIR" ]; then rm -rf "$LOCAL_BUNDLE_DIR"; fi
+  if [ -n "$LOCAL_BUNDLE_TMP" ]; then rm -f "$LOCAL_BUNDLE_TMP"; fi
+  if [ -n "$REMOTE_BUNDLE_TMP" ]; then rm -f "$REMOTE_BUNDLE_TMP"; fi
+  if [ -n "$MERGED_SEED_TMP" ]; then rm -f "$MERGED_SEED_TMP"; fi
+  if [ -n "$ERR_TMP" ]; then rm -f "$ERR_TMP"; fi
 }
 trap cleanup EXIT
 
@@ -387,24 +680,35 @@ fi
 # ---------- shared slug validation ----------
 [ -n "$SLUG" ] || { err "--slug is required"; usage; }
 [[ "$SLUG" =~ $SLUG_RE ]] || die 2 "invalid slug '$SLUG' (must match $SLUG_RE)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+HISTORY_HELPER="$SCRIPT_DIR/history_bundle.py"
 if [ "$STORAGE_DRIVER" = "s3" ]; then
   RPATH="$NS/$VIS/$SLUG"
+  HISTORY_RKEY="_history/$NS/$VIS/$SLUG.bundle"
 else
   RPATH="$REMOTE_DIR/$NS/$VIS/$SLUG"
+  HISTORY_RKEY="$REMOTE_DIR/_history/$NS/$VIS/$SLUG.bundle"
 fi
+HISTORY_PARENT="$(dirname "$HISTORY_RKEY")"
 
 # ---------- delete / unpublish ----------
 if [ "$MODE" = delete ]; then
   if [ "$DRY" = 1 ]; then
-    printf 'dry-run: would delete %s\n' "$NS/$VIS/$SLUG"
+    printf 'dry-run: would delete %s (and _history/%s/%s/%s.bundle)\n' "$NS/$VIS/$SLUG" "$NS" "$VIS" "$SLUG"
     exit 0
   fi
   if [ "$STORAGE_DRIVER" = "s3" ]; then
     _timeout 90 "$PY" "$S3_HELPER" delete "$RPATH" >&2 || die 5 "s3 delete failed for $RPATH"
+    _timeout 90 "$PY" "$S3_HELPER" delete_key "$HISTORY_RKEY" >&2 || die 5 "s3 history delete failed for $HISTORY_RKEY"
   elif [ "$USE_PY" = 1 ]; then
+    acquire_history_lock
     # Helper contract: ENOENT -> 0 (idempotent), any real failure -> 4 -> die.
     _timeout 90 "$PY" "$HELPER" delete "$RPATH" >&2 || die 5 "delete failed for $RPATH"
+    renew_history_lock
+    _timeout 90 "$PY" "$HELPER" delete_file "$HISTORY_RKEY" >&2 || die 5 "history delete failed for $HISTORY_RKEY"
+    release_history_lock
   else
+    acquire_history_lock
     CHECK_BATCH=$(mktemp)
     printf 'ls "%s"\n' "$RPATH" > "$CHECK_BATCH"
     check=0; _timeout 90 sftp -q "${SSH_OPTS[@]}" -b "$CHECK_BATCH" "$DEST" >/dev/null 2>&1 || check=$?
@@ -431,6 +735,41 @@ if [ "$MODE" = delete ]; then
         rm -f "$BATCH"; BATCH=''
         ;;
     esac
+    hcheck_batch=$(mktemp)
+    printf 'ls -1 "%s"\n' "$HISTORY_RKEY" > "$hcheck_batch"
+    hcheck=0; hcheck_out=''
+    hcheck_out=$(_timeout 90 sftp -q "${SSH_OPTS[@]}" -b "$hcheck_batch" "$DEST" 2>/dev/null) || hcheck=$?
+    rm -f "$hcheck_batch"
+    hcheck_out=$(printf '%s\n' "$hcheck_out" | tr -d '\r')
+    if [ "$hcheck" -eq 0 ]; then
+      renew_history_lock
+      BATCH=$(mktemp)
+      printf 'rm "%s"\n' "$HISTORY_RKEY" > "$BATCH"
+      run_sftp "$BATCH" || die 5 "could not delete remote history bundle $HISTORY_RKEY"
+      rm -f "$BATCH"; BATCH=''
+    elif [ "$hcheck" -eq 255 ] || [ "$hcheck" -eq 124 ]; then
+      die 5 "could not reach the remote host to delete $HISTORY_RKEY (sftp exit $hcheck)"
+    else
+      sftp_root_alive \
+        || die 5 "could not verify whether remote history bundle $HISTORY_RKEY exists for delete (sftp exit $hcheck, remote root unreachable)"
+      hls_batch=$(mktemp)
+      printf 'ls -1 "%s"\n' "$HISTORY_PARENT" > "$hls_batch"
+      hls_rc=0; hls_out=''
+      hls_out=$(_timeout 90 sftp -q "${SSH_OPTS[@]}" -b "$hls_batch" "$DEST" 2>/dev/null) || hls_rc=$?
+      rm -f "$hls_batch"
+      if [ "$hls_rc" -eq 0 ]; then
+        if printf '%s\n' "$hls_out" | tr -d '\r' | grep -qE "(^|/)${SLUG}\.bundle$"; then
+          renew_history_lock
+          BATCH=$(mktemp)
+          printf 'rm "%s"\n' "$HISTORY_RKEY" > "$BATCH"
+          run_sftp "$BATCH" || die 5 "could not delete remote history bundle $HISTORY_RKEY"
+          rm -f "$BATCH"; BATCH=''
+        fi
+      elif [ "$hls_rc" -eq 255 ] || [ "$hls_rc" -eq 124 ]; then
+        die 5 "could not verify whether remote history bundle $HISTORY_RKEY exists for delete (sftp exit $hls_rc)"
+      fi
+    fi
+    release_history_lock
   fi
   if [ -f "$MANIFEST" ]; then
     grep -vxF "$NS/$VIS/$SLUG" "$MANIFEST" > "$MANIFEST.new" || true
@@ -439,6 +778,9 @@ if [ "$MODE" = delete ]; then
   err "deleted: $NS/$VIS/$SLUG"
   exit 0
 fi
+
+# ---------- publish: git preflight ----------
+command -v git >/dev/null 2>&1 || die 3 "git CLI is required for artifact history bundles — install git and retry"
 
 # ---------- publish: input validation ----------
 [ -n "$FILE" ] || { err "FILE.html is required"; usage; }
@@ -479,20 +821,81 @@ URL="$PUBLIC_BASE_URL/$NS/$VIS/$SLUG/"
 # else (e.g. a bare 404 from an unprotected origin, DNS failure) is
 # inconclusive: an unprotected origin would start serving content right after
 # this publish, so an unproven gate refuses publication.
-if [ "$MODE" = publish ] && [ "${PROFILE_VERSION:-}" = 2 ] && [ "$VIS" = private ] && [ "$DRY" = 0 ]; then
-  pre_code=$(mktemp); pre_out=$(mktemp); pre_rc=0
-  _timeout 45 curl -sS -o "$pre_out" -w '%{http_code}' --max-time 40 "$URL" > "$pre_code" 2>/dev/null || pre_rc=$?
-  pre_status=$(cat "$pre_code" 2>/dev/null || true); rm -f "$pre_code" "$pre_out"
-  case "$pre_status" in
-    301|302|303|307|308|401|403)
-      err "pre-flight: /$PROJECT/private/ is Access-gated (HTTP $pre_status from the anonymous probe)"
+is_cf_access_redirect() { # <headers_file> <target_url> -> 0 valid Cloudflare Access redirect | 1 otherwise
+  local hdr_file=$1 target_url=$2
+  "$PY" - "$hdr_file" "$target_url" <<'PYEOF'
+import re, sys, urllib.parse
+CF_ACCESS_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.cloudflareaccess\.com$"
+)
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+    headers_txt = fh.read()
+target_url = sys.argv[2]
+locs = re.findall(r"^location:[ \t]*([^\r\n]*)", headers_txt, flags=re.IGNORECASE | re.MULTILINE)
+if len(locs) != 1:
+    raise SystemExit(1)
+loc = locs[0].strip()
+if not loc or "\\" in loc or any(ch.isspace() or ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in loc):
+    raise SystemExit(1)
+if loc.startswith("/") and not loc.startswith("//"):
+    raise SystemExit(0 if loc.startswith("/cdn-cgi/access/") else 1)
+try:
+    parsed = urllib.parse.urlsplit(loc)
+    target = urllib.parse.urlsplit(target_url)
+    port = parsed.port or 443
+    target_port = target.port or (443 if target.scheme.lower() == "https" else 80)
+except ValueError:
+    raise SystemExit(1)
+if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None:
+    raise SystemExit(1)
+host = (parsed.hostname or "").lower()
+if not host or not parsed.path.startswith("/cdn-cgi/access/"):
+    raise SystemExit(1)
+if port == 443 and CF_ACCESS_HOST_RE.fullmatch(host):
+    raise SystemExit(0)
+target_host = (target.hostname or "").lower()
+raise SystemExit(0 if (target_host and host == target_host and port == target_port) else 1)
+PYEOF
+}
+
+is_gated_http_response() { # <http_code> <headers_file> <target_url> -> 0 gated | 1 exposed(200) | 2 inconclusive
+  local code=$1 hdr_file=$2 target_url=$3
+  case "$code" in
+    401|403) return 0 ;;
+    301|302|303|307|308)
+      if is_cf_access_redirect "$hdr_file" "$target_url"; then
+        return 0
+      fi
+      return 2
       ;;
-    200)
-      die 7 "CRITICAL_SECURITY_FAILURE: pre-flight fetched the private path anonymously (HTTP 200) — Cloudflare Access is missing or does not cover /$PROJECT/private/. Nothing was uploaded; fix the Access application, then republish."
-      ;;
-    *)
-      die 8 "pre-flight could not prove that /$PROJECT/private/ is Access-gated (anonymous probe: HTTP ${pre_status:-none}, curl rc=$pre_rc). An unprotected origin would serve content right after this publish, so an unproven gate refuses it. Nothing was uploaded."
-      ;;
+    200) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+if [ "$MODE" = publish ] && [ "$VIS" = private ] && [ "$DRY" = 0 ]; then
+  if [ "${PROFILE_VERSION:-}" = 2 ]; then
+    pre_hdr=$(mktemp); pre_out=$(mktemp); pre_rc=0
+    pre_status=$(_timeout 45 curl -q -sS -o "$pre_out" -D "$pre_hdr" -w '%{http_code}' --max-time 40 "$URL" 2>/dev/null) || pre_rc=$?
+    gate_rc=0
+    is_gated_http_response "${pre_status:-}" "$pre_hdr" "$URL" || gate_rc=$?
+    rm -f "$pre_hdr" "$pre_out"
+    case "$gate_rc" in
+      0) err "pre-flight: /$PROJECT/private/ is Access-gated (HTTP $pre_status from the anonymous probe)" ;;
+      1) die 7 "CRITICAL_SECURITY_FAILURE: pre-flight fetched the private path anonymously (HTTP 200) — Cloudflare Access is missing or does not cover /$PROJECT/private/. Nothing was uploaded; fix the Access application, then republish." ;;
+      *) die 8 "pre-flight could not prove that /$PROJECT/private/ is Access-gated (anonymous probe: HTTP ${pre_status:-none}, curl rc=$pre_rc). An unprotected origin would serve content right after this publish, so an unproven gate refuses it. Nothing was uploaded." ;;
+    esac
+  fi
+  pre_h_url="$PUBLIC_BASE_URL/_history/$NS/$VIS/$SLUG.bundle"
+  pre_h_hdr=$(mktemp); pre_h_out=$(mktemp); pre_h_rc=0
+  pre_h_status=$(_timeout 45 curl -q -sS -o "$pre_h_out" -D "$pre_h_hdr" -w '%{http_code}' --max-time 40 "$pre_h_url" 2>/dev/null) || pre_h_rc=$?
+  h_gate_rc=0
+  is_gated_http_response "${pre_h_status:-}" "$pre_h_hdr" "$pre_h_url" || h_gate_rc=$?
+  rm -f "$pre_h_hdr" "$pre_h_out"
+  case "$h_gate_rc" in
+    0) err "pre-flight: /_history/$NS/$VIS/ is blocked/Access-gated (HTTP $pre_h_status from the anonymous probe)" ;;
+    1) die 7 "CRITICAL_SECURITY_FAILURE: pre-flight fetched private history bundle path anonymously (HTTP 200) — block /_history/* at your WAF, web server, or Cloudflare Access before publishing. Nothing was uploaded." ;;
+    *) die 8 "pre-flight could not prove that /_history/$NS/$VIS/ is blocked or Access-gated (anonymous probe: HTTP ${pre_h_status:-none}, curl rc=$pre_h_rc). Configure a WAF/server 403 block or Cloudflare Access rule on /_history/* before publishing private content. Nothing was uploaded." ;;
   esac
 fi
 
@@ -500,6 +903,7 @@ LOCAL_DOCS_DIR="$PWD/docs"
 LOCAL_ARTIFACT_ROOT="$LOCAL_DOCS_DIR/artifacts"
 LOCAL_ARTIFACT_DIR="$LOCAL_ARTIFACT_ROOT/$NS/$VIS/$SLUG"
 LOCAL_INDEX_PATH="$LOCAL_ARTIFACT_DIR/index.html"
+LOCAL_BUNDLE_PATH="$LOCAL_ARTIFACT_DIR/history.bundle"
 
 validate_local_archive_path() {
   local path
@@ -521,8 +925,10 @@ validate_local_archive_path
 if [ "$DRY" -eq 1 ]; then
   if [ "$STORAGE_DRIVER" = "s3" ]; then
     err "dry-run: would upload $FILE -> s3://$S3_BUCKET/$RPATH/index.html"
+    err "dry-run: would sync bundle -> s3://$S3_BUCKET/$HISTORY_RKEY"
   else
     err "dry-run: would upload $FILE -> $DEST:$RPATH/index.html"
+    err "dry-run: would sync bundle -> $DEST:$HISTORY_RKEY"
   fi
   err "dry-run: would also save local copy -> $LOCAL_INDEX_PATH"
   printf '%s\n' "$URL"
@@ -627,13 +1033,203 @@ if [ "$FORCE" -ne 1 ] && ! grep -qxF "$NS/$VIS/$SLUG" "$MANIFEST" 2>/dev/null; t
   fi
 fi
 
-# ---------- version + timestamp stamp ----------
+# ---------- sync remote history bundle + compute next version ----------
+# For SFTP backends, serialize the entire read-modify-write sequence with an
+# atomic stage-and-rename owner.<token> lock + lease renewal so concurrent
+# publishers cannot overwrite each other or delete another owner's lock.
+if [ "$STORAGE_DRIVER" != "s3" ]; then
+  acquire_history_lock
+fi
+
+REMOTE_BUNDLE_EXISTS=0
+REMOTE_BUNDLE_ETAG='*'
+REMOTE_INDEX_ETAG='*'
+REMOTE_BUNDLE_TMP=$(mktemp)
+ERR_TMP=$(mktemp)
+bundle_rc=0
+
+if [ "$STORAGE_DRIVER" = "s3" ]; then
+  etag_out=''
+  etag_out=$(_timeout 90 "$PY" "$S3_HELPER" get_bundle "$HISTORY_RKEY" "$REMOTE_BUNDLE_TMP" 2>"$ERR_TMP") || bundle_rc=$?
+  case "$bundle_rc" in
+    0)
+      REMOTE_BUNDLE_EXISTS=1
+      parsed_etag=$(printf '%s\n' "$etag_out" | sed -n 's/^etag://p' | head -n1)
+      if [ -n "$parsed_etag" ]; then
+        REMOTE_BUNDLE_ETAG="$parsed_etag"
+      else
+        rm -f "$ERR_TMP"; ERR_TMP=''
+        die 5 "remote history bundle $HISTORY_RKEY returned no ETag — refusing conditional overwrite"
+      fi
+      ;;
+    1)
+      REMOTE_BUNDLE_EXISTS=0
+      REMOTE_BUNDLE_ETAG='*'
+      rm -f "$REMOTE_BUNDLE_TMP"; REMOTE_BUNDLE_TMP=''
+      ;;
+    *)
+      bundle_reason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+      die 5 "could not download remote history bundle $HISTORY_RKEY (s3 get_bundle exit $bundle_rc${bundle_reason:+: $bundle_reason}) — failing closed"
+      ;;
+  esac
+  rm -f "$ERR_TMP"; ERR_TMP=''
+  idx_etag_rc=0
+  idx_etag_out=''
+  ERR_TMP=$(mktemp)
+  idx_etag_out=$(_timeout 90 "$PY" "$S3_HELPER" head_etag "$RPATH/index.html" 2>"$ERR_TMP") || idx_etag_rc=$?
+  case "$idx_etag_rc" in
+    0)
+      parsed_idx_etag=$(printf '%s\n' "$idx_etag_out" | sed -n 's/^etag://p' | head -n1)
+      if [ -n "$parsed_idx_etag" ]; then
+        REMOTE_INDEX_ETAG="$parsed_idx_etag"
+      else
+        rm -f "$ERR_TMP"; ERR_TMP=''
+        die 5 "remote index $RPATH/index.html returned no ETag — refusing conditional overwrite"
+      fi
+      ;;
+    1)
+      REMOTE_INDEX_ETAG='*'
+      ;;
+    *)
+      idx_reason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+      die 5 "could not probe remote index ETag for $RPATH/index.html (s3 head_etag exit $idx_etag_rc${idx_reason:+: $idx_reason}) — failing closed"
+      ;;
+  esac
+  rm -f "$ERR_TMP"; ERR_TMP=''
+elif [ "$USE_PY" = 1 ]; then
+  _timeout 90 "$PY" "$HELPER" get "$HISTORY_RKEY" "$REMOTE_BUNDLE_TMP" 2>"$ERR_TMP" || bundle_rc=$?
+  case "$bundle_rc" in
+    0)
+      REMOTE_BUNDLE_EXISTS=1
+      ;;
+    1)
+      REMOTE_BUNDLE_EXISTS=0
+      rm -f "$REMOTE_BUNDLE_TMP"; REMOTE_BUNDLE_TMP=''
+      ;;
+    *)
+      bundle_reason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+      die 5 "could not download remote history bundle $HISTORY_RKEY (sftp get exit $bundle_rc${bundle_reason:+: $bundle_reason}) — failing closed"
+      ;;
+  esac
+  rm -f "$ERR_TMP"; ERR_TMP=''
+else
+  BATCH=$(mktemp)
+  printf 'get "%s" "%s"\n' "$HISTORY_RKEY" "$REMOTE_BUNDLE_TMP" > "$BATCH"
+  _timeout 90 sftp -q "${SSH_OPTS[@]}" -b "$BATCH" "$DEST" >/dev/null 2>"$ERR_TMP" || bundle_rc=$?
+  rm -f "$BATCH"; BATCH=''
+  if [ "$bundle_rc" -eq 0 ] && [ -s "$REMOTE_BUNDLE_TMP" ]; then
+    REMOTE_BUNDLE_EXISTS=1
+  elif [ "$bundle_rc" -eq 255 ] || [ "$bundle_rc" -eq 124 ]; then
+    bundle_reason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+    die 5 "could not download remote history bundle $HISTORY_RKEY (sftp exit $bundle_rc${bundle_reason:+: $bundle_reason}) — failing closed"
+  else
+    if ! sftp_root_alive; then
+      bundle_reason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+      die 5 "could not verify whether remote history bundle $HISTORY_RKEY exists (remote root unreachable) — failing closed"
+    fi
+    ls_rc=0
+    ls_out=''
+    BATCH=$(mktemp)
+    printf 'ls -1 "%s"\n' "$HISTORY_PARENT" > "$BATCH"
+    ls_out=$(_timeout 90 sftp -q "${SSH_OPTS[@]}" -b "$BATCH" "$DEST" 2>/dev/null) || ls_rc=$?
+    rm -f "$BATCH"; BATCH=''
+    ls_out=$(printf '%s\n' "$ls_out" | tr -d '\r')
+    if [ "$ls_rc" -eq 0 ]; then
+      if printf '%s\n' "$ls_out" | grep -qxF "${SLUG}.bundle" || printf '%s\n' "$ls_out" | grep -qE "(^|/)${SLUG}\.bundle$"; then
+        bundle_reason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+        die 5 "remote history bundle $HISTORY_RKEY exists but could not be downloaded (sftp exit $bundle_rc${bundle_reason:+: $bundle_reason}) — failing closed"
+      fi
+      REMOTE_BUNDLE_EXISTS=0
+      rm -f "$REMOTE_BUNDLE_TMP"; REMOTE_BUNDLE_TMP=''
+    elif [ "$ls_rc" -eq 255 ] || [ "$ls_rc" -eq 124 ]; then
+      rm -f "$ERR_TMP"; ERR_TMP=''
+      die 5 "could not verify remote history bundle $HISTORY_RKEY (sftp exit $ls_rc) — failing closed"
+    elif sftp_mkdir_probe "$HISTORY_PARENT"; then
+      REMOTE_BUNDLE_EXISTS=0
+      rm -f "$REMOTE_BUNDLE_TMP"; REMOTE_BUNDLE_TMP=''
+    else
+      bundle_reason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+      die 5 "could not verify remote history bundle $HISTORY_RKEY (parent directory unresolvable or refused) — failing closed"
+    fi
+  fi
+  rm -f "$ERR_TMP"; ERR_TMP=''
+fi
+
+bundle_ver=0
+if [ "$REMOTE_BUNDLE_EXISTS" -eq 1 ]; then
+  rb_size=$(_stat_size "$REMOTE_BUNDLE_TMP" 2>/dev/null || true)
+  [[ "$rb_size" =~ ^[0-9]+$ ]] || die 5 "could not determine remote history bundle size"
+  [ "$rb_size" -le "$MAX_BUNDLE_BYTES" ] || die 5 "remote history bundle exceeds 10 MiB limit ($rb_size bytes)"
+  ERR_TMP=$(mktemp)
+  inspect_out=''
+  inspect_out=$(_timeout 90 "$PY" "$HISTORY_HELPER" inspect "$REMOTE_BUNDLE_TMP" 2>"$ERR_TMP") \
+    || { ireason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''; die 5 "remote history bundle $HISTORY_RKEY is corrupt or unreadable${ireason:+: $ireason}"; }
+  rm -f "$ERR_TMP"; ERR_TMP=''
+  bundle_ver=$(printf '%s\n' "$inspect_out" | sed -n 's/^version: //p' | head -n1)
+  bundle_commits=$(printf '%s\n' "$inspect_out" | sed -n 's/^commits: //p' | head -n1)
+  [[ "$bundle_ver" =~ ^[0-9]+$ ]] || die 5 "remote history bundle inspect returned non-numeric version: '${bundle_ver:-}'"
+  if [ -n "$bundle_commits" ]; then
+    [[ "$bundle_commits" =~ ^[0-9]+$ ]] || die 5 "remote history bundle inspect returned non-numeric commit count: '$bundle_commits'"
+    if [ "$((10#$bundle_commits))" -gt 0 ] && [ "$((10#$bundle_ver))" -lt 1 ]; then
+      die 5 "remote history bundle $HISTORY_RKEY contains commits without a valid vN version prefix"
+    fi
+  fi
+  bundle_ver=$((10#$bundle_ver))
+fi
+
+# Preserve retained local history.bundle even when remote bundle exists (merge +
+# conflict-check both bundles), and when remote bundle is absent (e.g. republish
+# after artifact_sftp_unpublish).
+SEED_BUNDLE_PATH=''
+local_bundle_ver=0
+LOCAL_BUNDLE_VALID=0
+if [ -L "$LOCAL_BUNDLE_PATH" ]; then
+  die 9 "local history bundle must not be a symlink: $LOCAL_BUNDLE_PATH"
+elif [ -e "$LOCAL_BUNDLE_PATH" ]; then
+  [ -f "$LOCAL_BUNDLE_PATH" ] || die 9 "local history bundle is not a regular file: $LOCAL_BUNDLE_PATH"
+  lb_size=$(_stat_size "$LOCAL_BUNDLE_PATH" 2>/dev/null || true)
+  [[ "$lb_size" =~ ^[0-9]+$ ]] || die 9 "could not determine retained local history bundle size"
+  [ "$lb_size" -le "$MAX_BUNDLE_BYTES" ] || die 9 "retained local history bundle exceeds 10 MiB limit ($lb_size bytes)"
+  ERR_TMP=$(mktemp)
+  lb_inspect_out=''
+  lb_inspect_out=$(_timeout 90 "$PY" "$HISTORY_HELPER" inspect "$LOCAL_BUNDLE_PATH" 2>"$ERR_TMP") \
+    || { lbreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''; die 9 "retained local history bundle $LOCAL_BUNDLE_PATH is corrupt or unreadable${lbreason:+: $lbreason}"; }
+  rm -f "$ERR_TMP"; ERR_TMP=''
+  local_bundle_ver=$(printf '%s\n' "$lb_inspect_out" | sed -n 's/^version: //p' | head -n1)
+  [[ "$local_bundle_ver" =~ ^[0-9]+$ ]] || die 9 "retained local history bundle inspect returned non-numeric version: '${local_bundle_ver:-}'"
+  local_bundle_ver=$((10#$local_bundle_ver))
+  LOCAL_BUNDLE_VALID=1
+fi
+
+if [ "$REMOTE_BUNDLE_EXISTS" -eq 1 ] && [ "$LOCAL_BUNDLE_VALID" -eq 1 ]; then
+  if cmp -s "$REMOTE_BUNDLE_TMP" "$LOCAL_BUNDLE_PATH"; then
+    SEED_BUNDLE_PATH="$REMOTE_BUNDLE_TMP"
+  else
+    EMPTY_MF=$(mktemp)
+    printf '[]\n' > "$EMPTY_MF"
+    MERGED_SEED_TMP=$(mktemp)
+    rm -f "$MERGED_SEED_TMP"
+    ERR_TMP=$(mktemp)
+    if ! _timeout 90 "$PY" "$HISTORY_HELPER" import-series "$EMPTY_MF" "$MERGED_SEED_TMP" "$REMOTE_BUNDLE_TMP" "$LOCAL_BUNDLE_PATH" >/dev/null 2>"$ERR_TMP"; then
+      mreason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$EMPTY_MF" "$ERR_TMP"; ERR_TMP=''
+      die 5 "local and remote history bundles conflict for $HISTORY_RKEY — refusing to drop history${mreason:+: $mreason}"
+    fi
+    rm -f "$EMPTY_MF" "$ERR_TMP"; ERR_TMP=''
+    SEED_BUNDLE_PATH="$MERGED_SEED_TMP"
+  fi
+elif [ "$REMOTE_BUNDLE_EXISTS" -eq 1 ]; then
+  SEED_BUNDLE_PATH="$REMOTE_BUNDLE_TMP"
+elif [ "$LOCAL_BUNDLE_VALID" -eq 1 ]; then
+  SEED_BUNDLE_PATH="$LOCAL_BUNDLE_PATH"
+fi
+
+# Keep legacy --<v>--<ts>.html version discovery so upgrades from legacy slugs never regress.
 if [ "$STORAGE_DRIVER" = "s3" ]; then
   # A failed listing must never look like "no versions": the publisher would
-  # reuse version 1 and overwrite the existing immutable snapshot in place.
+  # reuse version 1 and overwrite an existing versioned history.
   s3_versions=$(_timeout 90 "$PY" "$S3_HELPER" versions "$NS/$VIS/$SLUG" 2>/dev/null) \
     || die 5 "could not list the existing versions of $NS/$VIS/$SLUG (s3 versions exit $?) — refusing to reuse a version number"
-  last=$(printf '%s\n' "$s3_versions" | sed -nE "s|.*${SLUG}--([0-9]+)--[0-9TZ]+\.html$|\1|p" | sort -n | tail -1)
+  legacy_ver=$(printf '%s\n' "$s3_versions" | sed -nE "s|.*${SLUG}--([0-9]+)--[0-9TZ]+\.html$|\1|p" | sort -n | tail -1)
 else
   # Same invariant on the SFTP line: capture the listing's status explicitly (a
   # pipeline would report tail's), and split the assignment — bash 3.2 masks a
@@ -643,16 +1239,21 @@ else
   sftp_listing=$(sftp_versions_listing "$RPATH") || sftp_versions_rc=$?
   [ "$sftp_versions_rc" -eq 0 ] \
     || die 5 "could not list the existing versions of $NS/$VIS/$SLUG (sftp versions exit $sftp_versions_rc) — refusing to reuse a version number"
-  last=$(printf '%s\n' "$sftp_listing" | sed -nE "s|.*${SLUG}--([0-9]+)--[0-9TZ]+\.html$|\1|p" | sort -n | tail -1)
+  legacy_ver=$(printf '%s\n' "$sftp_listing" | sed -nE "s|.*${SLUG}--([0-9]+)--[0-9TZ]+\.html$|\1|p" | sort -n | tail -1)
 fi
-[ -n "$last" ] || last=0
+[ -n "$legacy_ver" ] || legacy_ver=0
+[[ "$legacy_ver" =~ ^[0-9]+$ ]] || die 5 "implausible non-numeric legacy version '$legacy_ver' listed for $NS/$VIS/$SLUG"
+legacy_ver=$((10#$legacy_ver))
 # An adversarial or corrupted listing must not wrap the arithmetic into a
-# negative "version" naming a snapshot nobody can identify.
-[ "$last" -le 999999 ] || die 5 "implausible version number $last listed for $NS/$VIS/$SLUG — refusing to publish over it"
+# negative "version" naming a commit nobody can identify.
+[ "$legacy_ver" -le 999999 ] || die 5 "implausible version number $legacy_ver listed for $NS/$VIS/$SLUG — refusing to publish over it"
+[ "$bundle_ver" -le 999999 ] || die 5 "implausible bundle version number $bundle_ver for $NS/$VIS/$SLUG — refusing to publish over it"
+[ "$local_bundle_ver" -le 999999 ] || die 9 "implausible local bundle version number $local_bundle_ver for $NS/$VIS/$SLUG — refusing to publish over it"
+last=$bundle_ver
+[ "$legacy_ver" -gt "$last" ] && last=$legacy_ver
+[ "$local_bundle_ver" -gt "$last" ] && last=$local_bundle_ver
 VER=$((last + 1))
 TS=$(date -u +%Y%m%dT%H%M%SZ)
-VFILE="${SLUG}--${VER}--${TS}.html"
-SNAPSHOT_URL="${URL}${VFILE}"
 
 LANG_ATTR=${DEFAULT_LANG:-th}
 TZ_NAME=${DEFAULT_TIMEZONE:-Asia/Bangkok}
@@ -817,8 +1418,6 @@ fi
 # them (Git Bash prints /e/... which Windows resolves as a relative path).
 wpath() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
 
-LOCAL_SNAPSHOT_PATH="$LOCAL_ARTIFACT_DIR/$VFILE"
-
 validate_local_archive_path
 mkdir -p "$LOCAL_ARTIFACT_DIR" \
   || die 9 "could not create local archive directory: $LOCAL_ARTIFACT_DIR"
@@ -826,27 +1425,138 @@ validate_local_archive_path
 
 LOCAL_INDEX_TMP=$(mktemp "$LOCAL_ARTIFACT_DIR/.index.html.XXXXXX") \
   || die 9 "could not stage local index copy: $LOCAL_INDEX_PATH"
-LOCAL_SNAPSHOT_TMP=$(mktemp "$LOCAL_ARTIFACT_DIR/.$VFILE.XXXXXX") \
-  || die 9 "could not stage local snapshot copy: $LOCAL_SNAPSHOT_PATH"
+LOCAL_BUNDLE_DIR=$(mktemp -d "$LOCAL_ARTIFACT_DIR/.bundle-stage.XXXXXX") \
+  || die 9 "could not create bundle staging directory: $LOCAL_ARTIFACT_DIR"
+LOCAL_BUNDLE_TMP="$LOCAL_BUNDLE_DIR/history.bundle"
+
+ERR_TMP=$(mktemp)
+if [ -n "$SEED_BUNDLE_PATH" ]; then
+  _timeout 90 "$PY" "$HISTORY_HELPER" commit "$STAMPED" "$LOCAL_BUNDLE_TMP" "$VER" "$TS" "$SEED_BUNDLE_PATH" >/dev/null 2>"$ERR_TMP" \
+    || { creason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''; die 9 "could not commit v${VER} to history bundle${creason:+: $creason}"; }
+else
+  _timeout 90 "$PY" "$HISTORY_HELPER" commit "$STAMPED" "$LOCAL_BUNDLE_TMP" "$VER" "$TS" >/dev/null 2>"$ERR_TMP" \
+    || { creason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''; die 9 "could not create history bundle for v${VER}${creason:+: $creason}"; }
+fi
+rm -f "$ERR_TMP"; ERR_TMP=''
+
+new_bundle_size=$(_stat_size "$LOCAL_BUNDLE_TMP" 2>/dev/null || true)
+[[ "$new_bundle_size" =~ ^[0-9]+$ ]] \
+  || die 9 "could not determine staged history bundle size"
+[ "$new_bundle_size" -le "$MAX_BUNDLE_BYTES" ] \
+  || die 9 "history bundle exceeds 10 MiB limit ($new_bundle_size bytes) — aborting before install or upload"
+
 cp "$STAMPED" "$LOCAL_INDEX_TMP" \
   || die 9 "could not write local index copy: $LOCAL_INDEX_PATH"
-cp "$STAMPED" "$LOCAL_SNAPSHOT_TMP" \
-  || die 9 "could not write local snapshot copy: $LOCAL_SNAPSHOT_PATH"
-mv -f "$LOCAL_INDEX_TMP" "$LOCAL_INDEX_PATH" \
-  || die 9 "could not install local index copy: $LOCAL_INDEX_PATH"
-LOCAL_INDEX_TMP=''
-mv -f "$LOCAL_SNAPSHOT_TMP" "$LOCAL_SNAPSHOT_PATH" \
-  || die 9 "could not install local snapshot copy: $LOCAL_SNAPSHOT_PATH"
-LOCAL_SNAPSHOT_TMP=''
-err "read-back: $(wpath "$LOCAL_INDEX_PATH")"
-err "snapshot: $(wpath "$LOCAL_SNAPSHOT_PATH")"
 
-# ---------- upload ----------
+# ---------- upload (bundle first, then index.html only) ----------
+# Upload staged files before committing them over the local archive so an S3
+# 412/409 conflict or transport failure never clobbers the prior local copy.
 if [ "$STORAGE_DRIVER" = "s3" ]; then
-  _timeout 120 "$PY" "$S3_HELPER" upload "$STAMPED" "$RPATH" "$VFILE" "$VIS" >&2 || die 5 "s3 upload failed for $RPATH"
+  pair_rc=0
+  ERR_TMP=$(mktemp)
+  _timeout 120 "$PY" "$S3_HELPER" publish_pair \
+    "$LOCAL_BUNDLE_TMP" "$HISTORY_RKEY" "$REMOTE_BUNDLE_ETAG" \
+    "$STAMPED" "$RPATH/index.html" "$REMOTE_INDEX_ETAG" "$VIS" >/dev/null 2>"$ERR_TMP" || pair_rc=$?
+  if [ "$pair_rc" -ne 0 ]; then
+    pp_reason=$(cat "$ERR_TMP" 2>/dev/null || true); rm -f "$ERR_TMP"; ERR_TMP=''
+    if [ "$pair_rc" -eq 5 ]; then
+      die 5 "concurrent publish conflict on $HISTORY_RKEY / $RPATH/index.html (remote state changed during publish) — retry publishing to re-sync${pp_reason:+ ($pp_reason)}"
+    fi
+    die 5 "s3 publish_pair failed for $HISTORY_RKEY / $RPATH/index.html (exit $pair_rc${pp_reason:+: $pp_reason})"
+  fi
+  rm -f "$ERR_TMP"; ERR_TMP=''
 elif [ "$USE_PY" = 1 ]; then
-  _timeout 120 "$PY" "$HELPER" upload "$STAMPED" "$RPATH" "$VFILE" >&2 || die 5 "sftp upload failed for $RPATH"
+  renew_history_lock
+  _timeout 120 "$PY" "$HELPER" upload_file "$LOCAL_BUNDLE_TMP" "$HISTORY_RKEY" >&2 || die 5 "sftp history bundle upload failed for $HISTORY_RKEY"
+  renew_history_lock
+  _timeout 120 "$PY" "$HELPER" upload "$STAMPED" "$RPATH" "-" >&2 || die 5 "sftp upload failed for $RPATH"
 else
+  renew_history_lock
+  swap_tag="$$.${RANDOM}"
+  TMP_REMOTE="${HISTORY_RKEY}.tmp.${swap_tag}"
+  BAK_REMOTE="${HISTORY_RKEY}.bak.${swap_tag}"
+  BATCH=$(mktemp)
+  {
+    printf -- '-mkdir %s/_history\n' "$REMOTE_DIR"
+    printf -- '-mkdir %s/_history/%s\n' "$REMOTE_DIR" "$NS"
+    printf -- '-mkdir %s\n' "$HISTORY_PARENT"
+    printf 'put "%s" "%s"\n' "$LOCAL_BUNDLE_TMP" "$TMP_REMOTE"
+    printf -- '-chmod 600 "%s"\n' "$TMP_REMOTE"
+  } > "$BATCH"
+  if ! run_sftp "$BATCH"; then
+    rm -f "$BATCH"; BATCH=''
+    CLEAN_BATCH=$(mktemp)
+    printf -- '-rm "%s"\n' "$TMP_REMOTE" > "$CLEAN_BATCH"
+    run_sftp "$CLEAN_BATCH" >/dev/null 2>&1 || true
+    rm -f "$CLEAN_BATCH"
+    die 5 "sftp history bundle stage upload failed for $HISTORY_RKEY"
+  fi
+  rm -f "$BATCH"; BATCH=''
+
+  if [ "$REMOTE_BUNDLE_EXISTS" -eq 0 ]; then
+    BATCH=$(mktemp)
+    printf 'rename "%s" "%s"\n' "$TMP_REMOTE" "$HISTORY_RKEY" > "$BATCH"
+    if ! run_sftp "$BATCH"; then
+      rm -f "$BATCH"; BATCH=''
+      CLEAN_BATCH=$(mktemp)
+      printf -- '-rm "%s"\n' "$TMP_REMOTE" > "$CLEAN_BATCH"
+      run_sftp "$CLEAN_BATCH" >/dev/null 2>&1 || true
+      rm -f "$CLEAN_BATCH"
+      die 5 "sftp history bundle install failed for $HISTORY_RKEY"
+    fi
+    rm -f "$BATCH"; BATCH=''
+  else
+    # Safe backup-and-swap: never remove prior bundle before replacement is installed.
+    BATCH=$(mktemp)
+    printf 'rename "%s" "%s"\n' "$HISTORY_RKEY" "$BAK_REMOTE" > "$BATCH"
+    if ! run_sftp "$BATCH"; then
+      rm -f "$BATCH"; BATCH=''
+      CLEAN_BATCH=$(mktemp)
+      printf -- '-rm "%s"\n' "$TMP_REMOTE" > "$CLEAN_BATCH"
+      run_sftp "$CLEAN_BATCH" >/dev/null 2>&1 || true
+      rm -f "$CLEAN_BATCH"
+      die 5 "sftp history bundle backup failed for $HISTORY_RKEY (original preserved)"
+    fi
+    rm -f "$BATCH"; BATCH=''
+
+    BATCH=$(mktemp)
+    printf 'rename "%s" "%s"\n' "$TMP_REMOTE" "$HISTORY_RKEY" > "$BATCH"
+    if ! run_sftp "$BATCH"; then
+      rm -f "$BATCH"; BATCH=''
+      REC_BATCH=$(mktemp)
+      {
+        printf 'rename "%s" "%s"\n' "$BAK_REMOTE" "$HISTORY_RKEY"
+        printf -- '-rm "%s"\n' "$TMP_REMOTE"
+      } > "$REC_BATCH"
+      run_sftp "$REC_BATCH" >/dev/null 2>&1 || true
+      rm -f "$REC_BATCH"
+      die 5 "sftp history bundle swap failed for $HISTORY_RKEY (original restored from backup)"
+    fi
+    rm -f "$BATCH"; BATCH=''
+
+    BATCH=$(mktemp)
+    printf 'ls -1 "%s"\n' "$HISTORY_RKEY" > "$BATCH"
+    if ! run_sftp "$BATCH" >/dev/null 2>&1; then
+      rm -f "$BATCH"; BATCH=''
+      REC_BATCH=$(mktemp)
+      {
+        printf 'rename "%s" "%s"\n' "$HISTORY_RKEY" "$TMP_REMOTE"
+        printf 'rename "%s" "%s"\n' "$BAK_REMOTE" "$HISTORY_RKEY"
+        printf -- '-rm "%s"\n' "$TMP_REMOTE"
+      } > "$REC_BATCH"
+      run_sftp "$REC_BATCH" >/dev/null 2>&1 || true
+      rm -f "$REC_BATCH"
+      die 5 "sftp history bundle install check failed for $HISTORY_RKEY (original restored from backup)"
+    fi
+    rm -f "$BATCH"; BATCH=''
+
+    BAK_RM_BATCH=$(mktemp)
+    printf -- '-rm "%s"\n' "$BAK_REMOTE" > "$BAK_RM_BATCH"
+    run_sftp "$BAK_RM_BATCH" >/dev/null 2>&1 || true
+    rm -f "$BAK_RM_BATCH"
+  fi
+
+  renew_history_lock
   BATCH=$(mktemp)
   {
     printf -- '-mkdir %s/%s\n'    "$REMOTE_DIR" "$NS"
@@ -856,12 +1566,24 @@ else
     printf -- '-rm "%s/index.html"\n' "$RPATH"
     printf 'rename "%s/index.html.tmp" "%s/index.html"\n' "$RPATH" "$RPATH"
     printf -- '-chmod 644 "%s/index.html"\n' "$RPATH"
-    printf 'put "%s" "%s/%s"\n' "$STAMPED" "$RPATH" "$VFILE"
-    printf -- '-chmod 644 "%s/%s"\n' "$RPATH" "$VFILE"
   } > "$BATCH"
   run_sftp "$BATCH" || die 5 "sftp upload failed for $RPATH"
+  rm -f "$BATCH"; BATCH=''
 fi
-err "published v${VER} (snapshot: ${VFILE})"
+
+release_history_lock
+
+# Install local archive copies after remote upload succeeds.
+mv -f "$LOCAL_INDEX_TMP" "$LOCAL_INDEX_PATH" \
+  || die 9 "could not install local index copy: $LOCAL_INDEX_PATH"
+LOCAL_INDEX_TMP=''
+mv -f "$LOCAL_BUNDLE_TMP" "$LOCAL_BUNDLE_PATH" \
+  || die 9 "could not install local history bundle: $LOCAL_BUNDLE_PATH"
+LOCAL_BUNDLE_TMP=''
+rm -rf "$LOCAL_BUNDLE_DIR"; LOCAL_BUNDLE_DIR=''
+err "read-back: $(wpath "$LOCAL_INDEX_PATH")"
+err "history-bundle: $(wpath "$LOCAL_BUNDLE_PATH")"
+err "published v${VER} (bundle: history.bundle)"
 
 mkdir -p "$(dirname "$MANIFEST")"
 grep -qxF "$NS/$VIS/$SLUG" "$MANIFEST" 2>/dev/null || printf '%s/%s/%s\n' "$NS" "$VIS" "$SLUG" >> "$MANIFEST"
@@ -873,7 +1595,7 @@ verify_url() {
   code=$(printf '%s' "$cfg" | _timeout 30 curl -q -sS -K - -o "$body" -D "$hdr" -w '%{http_code}' "${target}?cb=$$") \
     || { rm -f "$body" "$hdr"; return 1; }
   if [ "$code" != 200 ]; then
-    if [ "$code" = 302 ] && grep -qiE '^location:.*(cloudflareaccess\.com|/cdn-cgi/access/)' "$hdr"; then
+    if [ "$code" = 302 ] && is_cf_access_redirect "$hdr" "$target"; then
       rm -f "$body" "$hdr"; return 2
     fi
     if [ "$code" = 401 ] || [ "$code" = 403 ]; then
@@ -890,8 +1612,6 @@ verify_url() {
 verify_pair() {
   local cfg=$1 rc=0
   verify_url "$cfg" "$URL" || rc=$?
-  [ "$rc" -eq 0 ] || return "$rc"
-  verify_url "$cfg" "$SNAPSHOT_URL" || rc=$?
   return "$rc"
 }
 
@@ -942,11 +1662,34 @@ else
   err "note: private artifact uploaded; HTTP verify skipped (no Cloudflare Zero Trust service token in config)"
 fi
 
+probe_history_blocked() {
+  local target=$1 body hdr code
+  body=$(mktemp); hdr=$(mktemp)
+  code=$(_timeout 30 curl -q -sS -o "$body" -D "$hdr" -w '%{http_code}' "${target}?cb=$$") \
+    || { rm -f "$body" "$hdr"; err "ERROR: could not prove that history bundle is blocked (anonymous probe inconclusive); URL withheld."; return 8; }
+  if [ "$code" = 200 ]; then
+    rm -f "$body" "$hdr"
+    err "EXPOSED: history bundle is readable by unauthenticated requests at $target."
+    err "Block /_history/* at your WAF or web server immediately and take down the artifact:"
+    if [ -n "$PROJECT" ]; then err "  $0 --delete $SLUG --project $PROJECT"; else err "  $0 --delete $SLUG --tool $TOOL"; fi
+    return 7
+  fi
+  if [ "$code" = 302 ] && is_cf_access_redirect "$hdr" "$target"; then
+    rm -f "$body" "$hdr"; return 0
+  fi
+  if [ "$code" = 401 ] || [ "$code" = 403 ] || [ "$code" = 404 ]; then
+    rm -f "$body" "$hdr"; return 0
+  fi
+  rm -f "$body" "$hdr"
+  err "ERROR: could not prove that history bundle is blocked (HTTP ${code:-none}); URL withheld."
+  return 8
+}
+
 if [ "$VIS" != public ]; then
   private_rc=0
   probe_private "$URL" "index.html" || private_rc=$?
   [ "$private_rc" -eq 0 ] || exit "$private_rc"
-  probe_private "$SNAPSHOT_URL" "the versioned snapshot" || private_rc=$?
+  probe_history_blocked "$PUBLIC_BASE_URL/_history/$NS/$VIS/$SLUG.bundle" || private_rc=$?
   [ "$private_rc" -eq 0 ] || exit "$private_rc"
 fi
 

@@ -57,11 +57,11 @@ class ArtifactSftpMcpStdioTests(unittest.IsolatedAsyncioTestCase):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     status = await session.call_tool(
-                        "artifact_sftp.status",
+                        "artifact_sftp_status",
                         {"verify_connection": True},
                     )
                     boundary = await session.call_tool(
-                        "artifact_sftp.setup",
+                        "artifact_sftp_setup",
                         {"verify_connection": True},
                     )
 
@@ -133,19 +133,65 @@ class ArtifactSftpMcpStdioTests(unittest.IsolatedAsyncioTestCase):
             mock_bin.mkdir()
             mock_sftp = mock_bin / "sftp"
             mock_sftp.write_text(
-                """#!/usr/bin/env bash
-set -euo pipefail
-batch='' prev=''
-for argument in "$@"; do
-  if [ "$prev" = '-b' ]; then batch=$argument; fi
-  prev=$argument
-done
-if [ -n "$batch" ]; then
-  source=$(sed -n 's/^put "\\([^"\\]*\\)".*/\\1/p' "$batch" | tail -1)
-  if [ -n "$source" ]; then cp "$source" "$HOME/last-put.html"; fi
-  if head -n1 "$batch" | grep -q '^ls '; then exit 1; fi
-fi
-exit 0
+                """#!/usr/bin/env python3
+import os, re, shutil, sys
+args = sys.argv[1:]
+batch = ""
+for i, a in enumerate(args):
+    if a == "-b" and i + 1 < len(args):
+        batch = args[i + 1]
+if not batch:
+    sys.exit(0)
+home = os.environ["HOME"]
+lock_root = os.path.join(home, ".mock-lock-fs")
+os.makedirs(lock_root, exist_ok=True)
+lines = [ln.strip() for ln in open(batch, encoding="utf-8") if ln.strip()]
+for ln in lines:
+    if ln.startswith("put "):
+        m = re.fullmatch(r'put "([^"]+)" "([^"]+)"', ln)
+        if m and ".lock" not in m.group(2) and "owner." not in m.group(2):
+            shutil.copyfile(m.group(1), os.path.join(home, "last-put.html"))
+if any(".lock" in ln for ln in lines):
+    def mp(rp): return os.path.join(lock_root, rp.strip("/"))
+    for ln in lines:
+        ign = ln.startswith("-")
+        cl = ln[1:] if ign else ln
+        rc = 0
+        if (m := re.fullmatch(r'mkdir "?([^"]+)"?', cl)):
+            p = mp(m.group(1))
+            try:
+                if ign: os.makedirs(p, exist_ok=True)
+                else: os.makedirs(os.path.dirname(p), exist_ok=True); os.mkdir(p)
+            except OSError: rc = 1
+        elif (m := re.fullmatch(r'put "([^"]+)" "([^"]+)"', cl)):
+            dst = mp(m.group(2))
+            if not os.path.isdir(os.path.dirname(dst)): rc = 1
+            else: shutil.copyfile(m.group(1), dst)
+        elif (m := re.fullmatch(r'get "([^"]+)" "([^"]+)"', cl)):
+            src = mp(m.group(1))
+            if not os.path.isfile(src): rc = 1
+            else: shutil.copyfile(src, m.group(2))
+        elif (m := re.fullmatch(r'rename "([^"]+)" "([^"]+)"', cl)):
+            s, d = mp(m.group(1)), mp(m.group(2))
+            if not os.path.exists(s) or os.path.exists(d): rc = 1
+            else: os.rename(s, d)
+        elif (m := re.fullmatch(r'rm "([^"]+)"', cl)):
+            try: os.unlink(mp(m.group(1)))
+            except OSError: rc = 1
+        elif (m := re.fullmatch(r'rmdir "([^"]+)"', cl)):
+            try: os.rmdir(mp(m.group(1)))
+            except OSError: rc = 1
+        elif (m := re.fullmatch(r'ls -1 "([^"]+)"', cl)):
+            raw = m.group(1); p = mp(raw)
+            if os.path.isdir(p):
+                for n in sorted(os.listdir(p)): print(f"{raw.rstrip('/')}/{n}")
+            elif os.path.isfile(p): print(raw)
+            else: rc = 1
+        if rc != 0 and not ign: sys.exit(rc)
+    sys.exit(0)
+if lines and lines[0].startswith("ls "):
+    sys.exit(1)
+sys.exit(0)
 """,
                 encoding="utf-8",
             )
@@ -181,22 +227,22 @@ printf '403'
                     listing = await session.list_tools()
                     names = {tool.name for tool in listing.tools}
                     setup_status = await session.call_tool(
-                        "artifact_sftp.status",
+                        "artifact_sftp_status",
                         {"verify_connection": True},
                     )
                     setup = await session.call_tool(
-                        "artifact_sftp.setup",
+                        "artifact_sftp_setup",
                         {"verify_connection": True},
                     )
                     response = await session.call_tool(
-                        "artifact_sftp.read",
+                        "artifact_sftp_read",
                         {
                             "project_path": str(project),
                             "reference": "https://artifacts.example/codex/private/stdio-smoke/",
                         },
                     )
                     dry_run = await session.call_tool(
-                        "artifact_sftp.publish",
+                        "artifact_sftp_publish",
                         {
                             "project_path": str(project),
                             "source_path": str(source),
@@ -206,7 +252,7 @@ printf '403'
                         },
                     )
                     published = await session.call_tool(
-                        "artifact_sftp.publish",
+                        "artifact_sftp_publish",
                         {
                             "project_path": str(project),
                             "source_path": str(source),
@@ -216,7 +262,7 @@ printf '403'
                         },
                     )
                     unpublished = await session.call_tool(
-                        "artifact_sftp.unpublish",
+                        "artifact_sftp_unpublish",
                         {
                             "project_path": str(project),
                             "slug": "confirmed-smoke",
@@ -230,11 +276,15 @@ printf '403'
                     published_html = published_archive.read_text(encoding="utf-8")
                     uploaded_html = (home / "last-put.html").read_text(encoding="utf-8")
 
-        self.assertIn("artifact_sftp.publish", names)
-        self.assertIn("artifact_sftp.unpublish", names)
-        self.assertIn("artifact_sftp.read", names)
-        self.assertIn("artifact_sftp.list", names)
-        self.assertIn("artifact_sftp.status", names)
+        self.assertIn("artifact_sftp_publish", names)
+        self.assertIn("artifact_sftp_unpublish", names)
+        self.assertIn("artifact_sftp_read", names)
+        self.assertIn("artifact_sftp_list", names)
+        self.assertIn("artifact_sftp_migrate", names)
+        self.assertIn("artifact_sftp_status", names)
+        self.assertIn("artifact_sftp_setup", names)
+        for name in names:
+            self.assertRegex(name, r"^[a-zA-Z0-9_-]{1,64}$")
         self.assertFalse(setup_status.is_error)
         setup_status_result = setup_status.structured_content["result"]
         self.assertTrue(setup_status_result["ready"])

@@ -3,15 +3,17 @@
 # Artifact SFTP
 
 Artifact SFTP carries a document from draft to a stable URL on your own SFTP-backed web
-host — and ships the editorial skills that make the document worth publishing. It is a
-plugin for Codex, Claude, and OpenClaw.
+host or Cloudflare R2 / S3-compatible object storage — and ships the editorial skills that
+make the document worth publishing. It is a plugin for Codex, Claude, and OpenClaw.
 
-It returns a stable URL, keeps versioned snapshots, defaults to private visibility, and
+It returns a stable URL, serves latest-only `index.html`, keeps version history in a
+delta-compressed Git bundle (`history.bundle`), defaults to private visibility, and
 applies [Sarabun](https://fonts.google.com/specimen/Sarabun) as the default Thai font.
 
 The repository contains no hosting credentials and does not grant access to the
-maintainer's deployment. You need an SFTP account and a web server that serves its
-upload directory.
+maintainer's deployment. You need either an SFTP account with a web server serving its
+upload directory ([docs/setup.md](docs/setup.md)) or an S3/R2 bucket behind a custom domain
+([docs/plans/r2-provisioning-runbook.md](docs/plans/r2-provisioning-runbook.md)).
 
 ## The loop
 
@@ -25,17 +27,23 @@ skill you can invoke on its own.
 | **Structure** | summary first, architecture next, deep detail last; alerts and comparison tables where they earn their place | `artifact-curator` |
 | **Draw** | one diagram that survives a syntax check, or the smallest picture that makes the point | `visual-illustrator`, `show-me` |
 | **Audit** | five dimensions — prose, diagram syntax, structure, links, secrets. A leaked key or a dead link halts the publish | `artifact-audit` |
-| **Publish** | archived locally first, then uploaded, then byte-verified and probed for accidental exposure | `artifact_sftp.publish` |
-| **Keep** | every version stays under `docs/artifacts/`, and stale slugs get found later | `artifact_sftp.list`, `artifact-groom` |
+| **Publish** | archived locally first, then uploaded, then byte-verified and probed for accidental exposure | `artifact_sftp_publish` |
+| **Keep** | every version stays under `docs/artifacts/`, and stale slugs get found later | `artifact_sftp_list`, `artifact-groom` |
 
 ## What it does
 
 - Publishes a single HTML file to a stable URL. HTML, JavaScript, and application assets stay
   inline; the publisher adds the official Sarabun Google Fonts stylesheet as the one default
   external runtime dependency.
-- Keeps immutable timestamped versions beside the current `index.html`.
-- Keeps the stamped current file and snapshot in `docs/artifacts/<tool>/<visibility>/<slug>/`
-  before any SFTP upload.
+- Keeps version history in a single delta-compressed Git bundle (`history.bundle` built with
+  `git bundle create`, never zipping `.git`), uploaded to a non-web-served
+  `_history/<namespace>/<visibility>/<slug>.bundle` path instead of duplicate timestamped HTML
+  snapshots. Existing legacy `<slug>--<version>--<timestamp>.html` snapshots remain readable
+  and listable.
+- Keeps the stamped `index.html` and `history.bundle` in
+  `docs/artifacts/<namespace>/<visibility>/<slug>/` before any upload, and removes both the
+  served slug directory and remote `_history/<namespace>/<visibility>/<slug>.bundle` on
+  unpublish (while retaining the local archive).
 - Exposes publishing and local read-back to AI agents through a local stdio MCP server.
 - Separates runtimes (`codex`, `openclaw`, `claude`), and `private` and `public`, in the URL path.
 - Pins and verifies the SFTP host key.
@@ -88,7 +96,7 @@ and `.claude-plugin/` files are compatibility metadata for their current install
 plugin's MCP servers from a root `.mcp.json` or an `mcpServers` field in
 `.claude-plugin/plugin.json`, and reads neither the portable `mcp.json` nor
 `.codex-plugin/`. Without it the plugin installs and its skills load, but the host reports
-`0 plugin MCP servers` and every `artifact_sftp.*` tool is missing.
+`0 plugin MCP servers` and every `artifact_sftp_*` tool is missing.
 
 It is **not** a copy of `mcp.json`, because Claude Code is not an Agent Plugins host and
 supplies a different environment. Three differences are load-bearing:
@@ -126,7 +134,7 @@ The package includes a Claude Code compatibility [`.mcp.json`](.mcp.json) in add
 portable [mcp.json](mcp.json); the two have different host-variable contracts. The Claude entry
 uses its official persistent `${CLAUDE_PLUGIN_DATA}` location for the locked runtime, so a plugin
 update does not discard it. If the plugin looks installed but the host lists zero Artifact SFTP
-tools, reload/approve the host registration first; `artifact_sftp.status` cannot run until the MCP server
+tools, reload/approve the host registration first; `artifact_sftp_status` cannot run until the MCP server
 is discoverable. A conformant Agent Plugins host supplies the portable `PLUGIN_ROOT` and
 `PLUGIN_DATA` variables automatically; a host that omits either one has a plugin-launch problem,
 not an SFTP credential problem.
@@ -168,7 +176,7 @@ fallback.
 
 If a host reports that it cannot connect before any tools are listed, diagnose the launcher
 environment (plugin root, writable plugin data, `uv`, and the host's MCP process scope) using
-[docs/setup.md](docs/setup.md). If `artifact_sftp.status` is available but returns
+[docs/setup.md](docs/setup.md). If `artifact_sftp_status` is available but returns
 `ready: false`, the MCP server is connected. Use `verify_connection: true` on a fresh machine:
 it adds a bounded, no-write SFTP preflight using only the stored owner configuration. A result
 with `local_ready: true` and a failed `remote_connection` points to the SFTP boundary rather
@@ -178,46 +186,62 @@ The MCP-only policy and internal direct-invocation guards prevent ordinary routi
 They are not a privilege boundary against a process that already has unrestricted shell and
 filesystem access; enforce that stronger boundary in the AI host's tool or sandbox policy.
 
-The agent tool surface is deliberately small:
+The agent tool surface is deliberately small (**breaking change in v1.1.0:** tool names changed from dotted `artifact_sftp.*` to underscore `artifact_sftp_*`; update any direct caller configurations accordingly):
 
-- `artifact_sftp.status` checks readiness without writing configuration.
-- `artifact_sftp.setup` reports the pre-provisioning boundary. It never exposes a terminal
+- `artifact_sftp_status` checks readiness without writing configuration.
+- `artifact_sftp_setup` reports the pre-provisioning boundary. It never exposes a terminal
   command or collects a password, Cloudflare token, or private key.
-- `artifact_sftp.publish` accepts a regular project-local `.html`/`.htm` file. It is
+- `artifact_sftp_publish` accepts a regular project-local `.html`/`.htm` file. It is
   private by default and requires `confirm=true`; public publishing also requires
   `confirm_public=true`. It deliberately has no `--force` or `--allow-sensitive` escape
   hatch.
-- `artifact_sftp.unpublish` removes a published HTML artifact from the remote SFTP host by slug.
+- `artifact_sftp_unpublish` removes a published HTML artifact and its remote
+  `_history/<namespace>/<visibility>/<slug>.bundle` history bundle from the remote host by slug.
   Requires `confirm=true` (and `confirm_public=true` for public artifacts). Local archives
   under `docs/artifacts/` are strictly retained.
-- `artifact_sftp.read` resolves a canonical URL, `read-back:` line, or local archive path
+- `artifact_sftp_read` resolves a canonical URL, `read-back:` line, or local archive path
   and returns a bounded local excerpt. It never WebFetches a private viewer URL; returned
   HTML is marked untrusted and is not a rendering verdict.
-- `artifact_sftp.list` lists local artifact archives and discovered workspace HTML drafts in a project
+- `artifact_sftp_list` lists local artifact archives and discovered workspace HTML drafts in a project
   (Local-First) for auditing and grooming.
+- `artifact_sftp_migrate` compacts legacy `<slug>--<version>--<timestamp>.html` snapshot files into
+  a SHA-256-verified `history.bundle` (and uploads `_history/<namespace>/<visibility>/<slug>.bundle`
+  before removing duplicate legacy snapshots while keeping `index.html`). Supports `dry_run=true`,
+  `include_remote=false` (local-only), requires `confirm=true`, and requires `confirm_public=true`
+  when migrating public artifacts remotely.
 
 ## Agent workflow
 
-Call `artifact_sftp.status` with `verify_connection: true` before a first real publish.
+Call `artifact_sftp_status` with `verify_connection: true` before a first real publish.
 A ready result has `agent_action: "continue"`; a not-ready result has `agent_action: "stop"`.
 `local_ready: false` means the owner-side configuration/dependency boundary needs repair;
 `local_ready: true` plus a failed remote preflight means the SFTP boundary needs repair. When
 ready, call
-`artifact_sftp.publish` only after the required confirmation. The default is private; public
+`artifact_sftp_publish` only after the required confirmation. The default is private; public
 visibility needs a separate confirmation. The MCP server refuses to publish unless it first
-writes the stamped bytes to `docs/artifacts/<tool>/<visibility>/<slug>/`.
+writes the stamped bytes to `docs/artifacts/<namespace>/<visibility>/<slug>/` (legacy tool names
+remain valid namespaces).
 
-When setup is not ready, call `artifact_sftp.setup` only to receive its structured boundary,
+When setup is not ready, call `artifact_sftp_setup` only to receive its structured boundary,
 then stop. Do not ask an agent to inspect or paste the config, run a bundled setup script,
 install a dependency, or try direct SFTP/HTTP. The environment owner repairs the boundary and
-the agent re-runs `artifact_sftp.status` through MCP.
+the agent re-runs `artifact_sftp_status` through MCP.
 
-The local layout mirrors the remote artifact identity:
+The local layout mirrors the artifact identity:
 
 ```text
 docs/artifacts/codex/private/my-report/index.html
-docs/artifacts/codex/private/my-report/my-report--1--20260804T120000Z.html
+docs/artifacts/codex/private/my-report/history.bundle
 ```
+
+Remotely, only `index.html` is placed under `<namespace>/<visibility>/<slug>/`. Version
+history is synced to the non-web-served `_history/<namespace>/<visibility>/<slug>.bundle`
+object/file using conditional ETag writes (`If-None-Match: *` / `If-Match`) on S3/R2 and
+atomic temp-file rename on SFTP. Block `/_history/*` on any public custom domain (for example
+via a Cloudflare WAF rule or web-server deny rule) as defense in depth.
+
+Legacy archives containing `<slug>--<version>--<timestamp>.html` snapshots remain readable
+via `artifact_sftp_read` and continue to appear in `artifact_sftp_list`.
 
 `dry_run: true` reports the destination or unpublish target without modifying files. The current
 agent MCP policy does not expose force, sensitive-content override, or direct remote list operations.
@@ -233,18 +257,22 @@ page language and the footer time.
 
 A private artifact's URL is a *viewer* link, not a fetchable resource: the Cloudflare
 Zero Trust gate blocks even the publishing account from reading it over HTTP.
-Use `artifact_sftp.read` whenever an agent is asked to open, inspect, verify, or summarize an
+Use `artifact_sftp_read` whenever an agent is asked to open, inspect, verify, or summarize an
 artifact URL. It resolves the local archive before reading it, so an agent that just published
 the file must not stop at an HTTP access error. Read an artifact from the local archive instead:
 
 ```text
-docs/artifacts/<tool>/<visibility>/<slug>/index.html
-docs/artifacts/<tool>/<visibility>/<slug>/<slug>--<version>--<timestamp>.html
+docs/artifacts/<namespace>/<visibility>/<slug>/index.html
+docs/artifacts/<namespace>/<visibility>/<slug>/history.bundle
 ```
 
-The URL path encodes the archive path: `https://.../<tool>/<visibility>/<slug>/` maps to
-`docs/artifacts/<tool>/<visibility>/<slug>/`. Pass the URL or exact `read-back:` value to the
-MCP tool. Never WebFetch the artifact URL or use SFTP as a read fallback.
+Legacy `<slug>--<version>--<timestamp>.html` snapshots also remain readable when present.
+
+The URL path encodes the archive path: `https://.../<namespace>/<visibility>/<slug>/` maps to
+`docs/artifacts/<namespace>/<visibility>/<slug>/` (legacy tool names such as `codex`, `openclaw`,
+and `claude` remain valid namespaces). Pass the URL or exact `read-back:` value to the
+MCP tool. Never WebFetch the artifact URL or use direct/manual SFTP as a read fallback
+(the `artifact_sftp_read` MCP tool handles authenticated Tier 2 remote SFTP/S3 fallback internally).
 
 ## Security model
 
@@ -263,6 +291,18 @@ For vulnerability reports, follow [SECURITY.md](SECURITY.md).
 
 ## Maintainer development
 
+Owner-side SFTP → Cloudflare R2 migration (never invoked by AI agents; compacts legacy snapshots
+into SHA-256-verified `_history/<dst>/<vis>/<slug>.bundle` and verifies R2 read-back before any
+optional `--delete-source`):
+
+```bash
+uv run python tools/migrate_sftp_to_r2.py \
+  --source-config ~/.config/artifact-sftp/config.bak-<stamp> \
+  --target-config ~/.config/artifact-sftp/config \
+  --target-project <project-id> \
+  --dry-run
+```
+
 The following are maintainer-only implementation regressions, not AI-agent operational
 fallbacks. The test suites are offline: they replace SFTP and HTTP clients with throwaway mocks
 and never read the real local configuration.
@@ -279,7 +319,10 @@ for script in skills/artifact-sftp/scripts/*.sh \
   skills/artifact-sftp-read/scripts/*.sh; do
   bash -n "$script"
 done
-python3 -m py_compile skills/artifact-sftp/scripts/sftp_helper.py
+python3 -m py_compile skills/artifact-sftp/scripts/history_bundle.py \
+  skills/artifact-sftp/scripts/s3_helper.py \
+  skills/artifact-sftp/scripts/sftp_helper.py \
+  src/artifact_sftp_mcp/*.py
 ```
 
 ## License

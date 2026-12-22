@@ -42,19 +42,22 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         version=_package_version("artifact-sftp-mcp"),
         description="MCP-only AI-agent publishing and local read-back for HTML artifacts through an existing pinned SFTP configuration.",
         instructions=(
-            "This is the only Artifact SFTP execution surface for AI agents. Use artifact_sftp.status before a first "
+            "This is the only Artifact SFTP execution surface for AI agents. Use artifact_sftp_status before a first "
             "publish; pass verify_connection=true when a no-write remote preflight is required. If the server is "
-            "not ready, stop rather than invoking a direct setup script. Private URLs "
-            "are viewer links, not read sources: call artifact_sftp.read on the local read-back reference instead. "
-            "Never put credentials, tokens, or private-key contents in tool arguments. Publishing is private "
-            "by default and always requires confirm=true; the calling skill may hold standing approval for "
-            "that private path, granted in advance by the repository owner. Public publishing additionally "
+            "not ready, stop rather than invoking a direct setup script. Publishes store latest-only index.html "
+            "and synced Git history.bundle (no duplicate snapshot files). When artifact_sftp_list reports "
+            "legacy_migration_candidates_count > 0, offer artifact_sftp_migrate (dry_run=true first, then "
+            "confirm=true; plus confirm_public=true for public remote migrations) to compact legacy snapshots. "
+            "Private URLs are viewer links, not read sources: call artifact_sftp_read on the local read-back "
+            "reference instead. Never put credentials, tokens, or private-key contents in tool arguments. Publishing "
+            "is private by default and always requires confirm=true; the calling skill may hold standing approval "
+            "for that private path, granted in advance by the repository owner. Public publishing additionally "
             "requires explicit approval in the turn plus confirm_public=true, and is never automatic."
         ),
     )
 
     @server.tool(
-        name="artifact_sftp.status",
+        name="artifact_sftp_status",
         title="Check Artifact SFTP setup",
         description=(
             "Read local Artifact SFTP readiness without changing configuration. Set verify_connection=true "
@@ -69,7 +72,7 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         return _tool_result(adapter.setup_status(verify_connection=verify_connection))  # type: ignore[return-value]
 
     @server.tool(
-        name="artifact_sftp.setup",
+        name="artifact_sftp_setup",
         title="Check the Artifact SFTP provisioning boundary",
         description=(
             "Report whether pre-provisioned configuration is required. This MCP-only tool never exposes "
@@ -82,10 +85,12 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         return _tool_result(adapter.setup_instructions(verify_connection=verify_connection))  # type: ignore[return-value]
 
     @server.tool(
-        name="artifact_sftp.publish",
+        name="artifact_sftp_publish",
         title="Publish an Artifact SFTP HTML file",
         description=(
-            "Publish one regular .html/.htm file within an absolute project_path. "
+            "Publish one regular .html/.htm file within an absolute project_path as latest-only index.html "
+            "while syncing version history in a delta-compressed Git bundle (history.bundle locally, "
+            "_history/<ns>/<vis>/<slug>.bundle remotely). "
             "Private is the default. A real publish requires confirm=true; a public publish also requires "
             "confirm_public=true. This v1 tool never exposes force or allow-sensitive overrides. "
             "Optional project selects the v1 project namespace (/PROJECT/visibility/slug/; also read from "
@@ -119,12 +124,12 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         )  # type: ignore[return-value]
 
     @server.tool(
-        name="artifact_sftp.unpublish",
+        name="artifact_sftp_unpublish",
         title="Unpublish an Artifact SFTP slug",
         description=(
-            "Remove a published HTML artifact from the remote SFTP host by slug. "
-            "Private is the default. Unpublishing requires confirm=true; unpublishing a public "
-            "artifact also requires confirm_public=true. Local archives are always retained."
+            "Remove a published HTML artifact and its remote Git history bundle (_history/<ns>/<vis>/<slug>.bundle) "
+            "from the remote host by slug. Private is the default. Unpublishing requires confirm=true; unpublishing "
+            "a public artifact also requires confirm_public=true. Local archives are always retained."
         ),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True),
     )
@@ -152,10 +157,11 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         )  # type: ignore[return-value]
 
     @server.tool(
-        name="artifact_sftp.read",
-        title="Read an Artifact SFTP archive (Local-First with Remote SFTP Fallback)",
+        name="artifact_sftp_read",
+        title="Read an Artifact SFTP archive (Local-First with Remote Fallback)",
         description=(
-            "Resolve a canonical URL, read-back line, or archive path to local archive (Tier 1) or securely fetch and cache via remote SFTP (Tier 2). "
+            "Resolve a canonical URL, read-back line, or archive path to local archive (Tier 1) or securely fetch and cache via remote storage (Tier 2), "
+            "best-effort syncing the remote history.bundle alongside index.html. "
             "Returns a bounded, untrusted HTML excerpt and never fetches an unauthenticated private viewer URL."
         ),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True),
@@ -176,12 +182,12 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
         )  # type: ignore[return-value]
 
     @server.tool(
-        name="artifact_sftp.list",
+        name="artifact_sftp_list",
         title="List local Artifact SFTP archives and HTML drafts",
         description=(
             "List local artifact archives and HTML drafts in a project (Local-First). "
-            "Inspects docs/artifacts/<tool>/<visibility>/<slug>/, parses snapshot versions, "
-            "and discovers workspace HTML drafts for auditing and grooming, bounded by limit."
+            "Inspects docs/artifacts/<ns>/<visibility>/<slug>/, reports history.bundle metadata and versions "
+            "alongside legacy snapshot files, and discovers workspace HTML drafts for auditing and grooming, bounded by limit."
         ),
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     )
@@ -197,6 +203,42 @@ def build_server(service: ArtifactSftpService | None = None) -> MCPServer:
                 tool=tool,
                 visibility=visibility,
                 limit=limit,
+            )
+        )  # type: ignore[return-value]
+
+    @server.tool(
+        name="artifact_sftp_migrate",
+        title="Migrate legacy HTML snapshots to Git history bundles",
+        description=(
+            "Compact legacy <slug>--<version>--<timestamp>.html snapshot files into a SHA-256-verified "
+            "Git history bundle (history.bundle locally and _history/<namespace>/<visibility>/<slug>.bundle remotely), "
+            "then remove duplicate legacy snapshots while keeping index.html intact. Preview with dry_run=true first; "
+            "real migration requires confirm=true (and confirm_public=true when migrating public artifacts remotely)."
+        ),
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True),
+    )
+    def migrate(
+        project_path: str,
+        slug: str | None = None,
+        tool: str | None = None,
+        project: str | None = None,
+        visibility: str | None = None,
+        include_remote: bool = True,
+        dry_run: bool = False,
+        confirm: bool = False,
+        confirm_public: bool = False,
+    ) -> ToolOutput:
+        return _tool_result(
+            adapter.migrate(
+                project_path=project_path,
+                slug=slug,
+                tool=tool,
+                project=project,
+                visibility=visibility,
+                include_remote=include_remote,
+                dry_run=dry_run,
+                confirm=confirm,
+                confirm_public=confirm_public,
             )
         )  # type: ignore[return-value]
 

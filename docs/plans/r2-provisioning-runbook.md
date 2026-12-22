@@ -10,7 +10,7 @@
 
 | Fact | Evidence |
 |---|---|
-| Active profile is still **legacy SFTP** (password auth), READY, remote preflight `verified` | `artifact_sftp.setup(verify_connection=true)` → `auth: password`, `READY`, `remote_connection.status: verified`; no `PROFILE_VERSION` line | <!-- pragma: allowlist secret -->
+| Active profile is still **legacy SFTP** (password auth), READY, remote preflight `verified` | `artifact_sftp_setup(verify_connection=true)` → `auth: password`, `READY`, `remote_connection.status: verified`; no `PROFILE_VERSION` line | <!-- pragma: allowlist secret -->
 | R2 bucket **`pundai`** exists (APAC, Standard, created 2024-05-29), no `r2.dev` indication | `GET /accounts/{id}/r2/buckets` + `/r2/buckets/pundai` |
 | Access app **`Artifacts all tools private`** already covers `artifacts.ngs.bz/*/private/*` | `GET /accounts/{id}/access/apps` |
 | **No** Access app for a new R2 hostname yet | same listing — only `artifacts.ngs.bz` + two `thclaws.ngs.bz` apps |
@@ -91,11 +91,11 @@ printf '%s\n' "$CLOUDFLARE_SECRET_ACCESS_KEY" | \
 ## 6. Post-switch verification
 
 **Agent can verify (MCP only):**
-- `artifact_sftp.setup(verify_connection=true)` → must report `storage driver: s3` and `profile version: v1 project namespace`, remote preflight `verified`.
-- A private canary publish → the v1 pre-flight anonymous probe must show the R2 host is Access-gated; `exit 7` = exposed (stop), `exit 8` = inconclusive (stop) — both mean "nothing uploaded".
+- `artifact_sftp_setup(verify_connection=true)` → must report `storage driver: s3` and `profile version: v1 project namespace`, remote preflight `verified`.
+- A private canary publish → the v1 pre-flight anonymous probes must show BOTH `/<project>/private/` AND `/_history/<project>/private/<slug>.bundle` are blocked/Access-gated; `exit 7` = exposed (stop), `exit 8` = inconclusive (stop) — both mean "nothing uploaded".
 
 **Owner must verify (dashboard, not provable by MCP):**
-- `r2.dev` disabled; custom domain **Active**; Access app covers `r2-artifacts.ngs.bz/*/private/*`; Transform Rule deployed; `artifacts.ngs.bz` DNS untouched.
+- `r2.dev` disabled; custom domain **Active**; Access app covers `r2-artifacts.ngs.bz/*/private/*`; **WAF block rule or Cloudflare Access rule explicitly blocks `r2-artifacts.ngs.bz/_history/*`** (returning `403` or Access redirect — note that `/*/private/*` does NOT match the three-segment `/_history/<project>/private/*` path!); Transform Rule deployed; `artifacts.ngs.bz` DNS untouched.
 
 ---
 
@@ -109,11 +109,34 @@ cp ~/.config/artifact-sftp/config.bak-<stamp>.XXXXXX ~/.config/artifact-sftp/con
 chmod 600 ~/.config/artifact-sftp/config
 ```
 
-Then `artifact_sftp.setup` reports `auth: password` / `profile: legacy` again. Legacy artifacts on `artifacts.ngs.bz` never moved, so they keep resolving throughout.
+Then `artifact_sftp_setup` reports `auth: password` / `profile: legacy` again. Legacy artifacts on `artifacts.ngs.bz` never moved, so they keep resolving throughout.
 
 ---
 
-## 8. Open owner decisions
+## 8. Migrating existing SFTP artifacts to R2 (owner terminal)
+
+After Stage D proves the R2 profile works, copy existing SFTP artifacts (compacting any legacy `--<v>--<ts>.html` snapshots into a single SHA-256-verified `_history/<dst>/<vis>/<slug>.bundle`) using the owner-side CLI:
+
+```bash
+# 1. Dry-run preview (zero writes)
+uv run python tools/migrate_sftp_to_r2.py \
+  --source-config ~/.config/artifact-sftp/config.bak-<stamp>.XXXXXX \
+  --target-config ~/.config/artifact-sftp/config \
+  --target-project <project-id> \
+  --dry-run
+
+# 2. Migrate + verify SHA-256 read-back (keeps SFTP source intact)
+uv run python tools/migrate_sftp_to_r2.py \
+  --source-config ~/.config/artifact-sftp/config.bak-<stamp>.XXXXXX \
+  --target-config ~/.config/artifact-sftp/config \
+  --target-project <project-id>
+```
+
+Use `--namespace-map codex=proj-a,openclaw=proj-b` when splitting legacy tool roots into separate v1 project ids, `--project-path <dir>` to mirror `index.html` + `history.bundle` locally, and add `--delete-source` only after confirming the R2 URLs serve cleanly.
+
+---
+
+## 9. Open owner decisions
 
 - Access policy audience for the new app (mirror the existing one, or tighten to a named group).
 - Whether to keep `openclaw` as `DEFAULT_TOOL` (provenance only in v1).

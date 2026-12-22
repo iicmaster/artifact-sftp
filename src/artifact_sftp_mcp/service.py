@@ -26,7 +26,8 @@ from .models import ErrorDetail, ToolOutput
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 SNAPSHOT_RE = re.compile(r"^([a-z0-9][a-z0-9-]{0,62})--([1-9][0-9]*)--([0-9]{8}T[0-9]{6}Z)\.html$")
 PROFILE_V1_RE = re.compile(r"^(profile version: v1 project namespace)$")
-PUBLISHED_RE = re.compile(r"^published v([1-9][0-9]*) \(snapshot: ([^)]+)\)$")
+PUBLISHED_RE = re.compile(r"^published v([1-9][0-9]*) \((?:snapshot|bundle): ([^)]+)\)$")
+MAX_BUNDLE_BYTES = 10 * 1024 * 1024
 def _posix_to_win(value: str) -> str:
     # Windows hosts: Git Bash child scripts print POSIX drive paths (/e/...);
     # Windows pathlib treats those as relative. Normalize to e:/... before use.
@@ -38,6 +39,7 @@ def _posix_to_win(value: str) -> str:
 
 READ_BACK_RE = re.compile(r"^read-back: ((?:/|[A-Za-z]:[\\/]|\\\\).+)$")
 SNAPSHOT_PATH_RE = re.compile(r"^snapshot: ((?:/|[A-Za-z]:[\\/]|\\\\).+)$")
+HISTORY_BUNDLE_PATH_RE = re.compile(r"^history-bundle: ((?:/|[A-Za-z]:[\\/]|\\\\).+)$")
 AUTH_RE = re.compile(r"^auth: (password|ssh-key|1password|s3-api-token)$")
 STORAGE_DRIVER_RE = re.compile(r"^storage driver: (sftp|s3)$")
 DEFAULT_TOOL_RE = re.compile(r"^default tool: (codex|openclaw|claude)$")
@@ -337,6 +339,11 @@ class ArtifactSftpService:
             # owner-managed local config boundary, not remote reachability.
             "configuration_required": not local_ready,
             "remote_connection_required": verify_connection and not ready,
+            "capabilities": [
+                "git_bundle_history",
+                "legacy_snapshot_migration",
+                "s3_r2_driver",
+            ],
         }
         return ServiceResponse(
             ToolOutput(ok=True, operation="setup_status", exit_code=command.returncode, result=result)
@@ -499,19 +506,17 @@ class ArtifactSftpService:
         markers = self._publish_markers(command.stderr)
         read_back = markers.get("read_back")
         snapshot = markers.get("snapshot")
-        if read_back is None or snapshot is None:
+        history_bundle = markers.get("history_bundle")
+        if read_back is None or (snapshot is None and history_bundle is None):
             return self._error(
                 "publish", 0, "publish_contract_error",
                 "Publisher succeeded without the required local archive markers.",
                 "Do not treat the remote URL as readable evidence; inspect the local archive gate.",
             )
         current = self._archive_details(_posix_to_win(read_back), project, "publish")
-        snapshot_details = self._archive_details(_posix_to_win(snapshot), project, "publish")
         if isinstance(current, ServiceResponse):
             return current
-        if isinstance(snapshot_details, ServiceResponse):
-            return snapshot_details
-        if current["kind"] != "current" or snapshot_details["kind"] != "snapshot":
+        if current["kind"] != "current":
             return self._error(
                 "publish", 0, "publish_contract_error",
                 "Publisher returned archive paths with unexpected identities.",
@@ -523,7 +528,35 @@ class ArtifactSftpService:
                 "Publisher archive identity does not match the requested target.",
                 "Stop and inspect the local project before publishing again.",
             )
+        snapshot_path: str | None = None
+        snapshot_filename: str | None = None
+        if snapshot is not None:
+            snapshot_details = self._archive_details(_posix_to_win(snapshot), project, "publish")
+            if isinstance(snapshot_details, ServiceResponse):
+                return snapshot_details
+            if snapshot_details["kind"] != "snapshot":
+                return self._error(
+                    "publish", 0, "publish_contract_error",
+                    "Publisher returned archive paths with unexpected identities.",
+                    "Do not retry blindly; inspect the archive path contract.",
+                )
+            snapshot_path = snapshot_details["path"]
+            snapshot_filename = snapshot_details["filename"]
+        history_bundle_path: str | None = None
+        if history_bundle is not None:
+            bundle_details = self._bundle_details(
+                _posix_to_win(history_bundle), project, namespace, visibility, slug
+            )
+            if isinstance(bundle_details, ServiceResponse):
+                return bundle_details
+            history_bundle_path = bundle_details["path"]
         version = markers.get("version")
+        if history_bundle is not None and version is None:
+            return self._error(
+                "publish", 0, "publish_contract_error",
+                "Publisher returned a history bundle marker without a published version.",
+                "Do not treat the publish as complete; inspect the publisher output contract.",
+            )
         result = {
             "status": "published",
             "dry_run": False,
@@ -534,8 +567,9 @@ class ArtifactSftpService:
             "visibility": visibility,
             "version": version,
             "read_back_path": current["path"],
-            "snapshot_path": snapshot_details["path"],
-            "snapshot_filename": snapshot_details["filename"],
+            "history_bundle_path": history_bundle_path,
+            "snapshot_path": snapshot_path,
+            "snapshot_filename": snapshot_filename,
             "archive_sha256": current["sha256"],
             "verification": {
                 "local_archive": "written",
@@ -687,7 +721,7 @@ class ArtifactSftpService:
                 return classified
         mapping = {
             2: ("invalid_input", "Publisher rejected the unpublish arguments.", "Correct the tool arguments and retry."),
-            3: ("config_or_auth_failed", "Artifact SFTP configuration or authentication is not ready.", "Call artifact_sftp.status and stop; an MCP owner must provision the environment out of band."),
+            3: ("config_or_auth_failed", "Artifact SFTP configuration or authentication is not ready.", "Call artifact_sftp_status and stop; an MCP owner must provision the environment out of band."),
             5: ("remote_operation_failed", "SFTP remote deletion failed.", "Check the pinned host, account access, and remote permissions."),
         }
         code, message, recovery = mapping.get(
@@ -779,36 +813,75 @@ class ArtifactSftpService:
                                 snapshots.append((v_num, ts, child))
 
                         snapshots.sort(key=lambda s: (s[0], s[1]))
-                        latest_version = snapshots[-1][0] if snapshots else (1 if index_present else 0)
-                        latest_snapshot = snapshots[-1][2].name if snapshots else ("index.html" if index_present else "")
-                        latest_timestamp = snapshots[-1][1] if snapshots else ""
-
-                        latest_mtime: int | None = None
-                        try:
-                            mtime_target = snapshots[-1][2] if snapshots else (index_file if index_present else slug_dir)
-                            latest_mtime = int(mtime_target.stat().st_mtime)
-                        except OSError:
-                            pass
-
                         artifacts.append({
                             "project": t_name,
                             "tool": t_name if t_name in TOOLS else None,
                             "visibility": v_name,
                             "slug": slug,
-                            "latest_version": latest_version,
-                            "latest_snapshot": latest_snapshot,
-                            "latest_timestamp": latest_timestamp,
+                            "latest_version": snapshots[-1][0] if snapshots else (1 if index_present else 0),
+                            "latest_snapshot": snapshots[-1][2].name if snapshots else ("index.html" if index_present else ""),
+                            "latest_timestamp": snapshots[-1][1] if snapshots else "",
                             "snapshot_count": len(snapshots),
+                            "history_bundle_present": (slug_dir / "history.bundle").is_file() and not (slug_dir / "history.bundle").is_symlink(),
+                            "history_bundle_path": str(slug_dir / "history.bundle") if ((slug_dir / "history.bundle").is_file() and not (slug_dir / "history.bundle").is_symlink()) else None,
+                            "history_bundle_size": 0,
+                            "history_bundle_version": None,
                             "archive_dir": str(slug_dir),
                             "index_present": index_present,
                             "index_sha256": index_sha256,
-                            "mtime": latest_mtime,
+                            "mtime": None,
+                            "_slug_dir": slug_dir,
+                            "_index_file": index_file if index_present else None,
+                            "_latest_snapshot_path": snapshots[-1][2] if snapshots else None,
                         })
 
+        legacy_migration_candidates_count = sum(
+            1 for item in artifacts if int(item["snapshot_count"]) > 0
+        )
         total_artifacts_count = len(artifacts)
         artifacts_truncated = total_artifacts_count > clamped_limit
         if artifacts_truncated:
             artifacts = artifacts[:clamped_limit]
+
+        # Inspect history bundles only for the truncated result window to avoid
+        # N+1 subprocess storms on large project inventories.
+        for item in artifacts:
+            slug_dir = item.pop("_slug_dir")
+            index_file = item.pop("_index_file")
+            latest_snap_path = item.pop("_latest_snapshot_path")
+            assert isinstance(slug_dir, Path)
+            bundle_file = slug_dir / "history.bundle"
+            bundle_present = bool(item["history_bundle_present"])
+            bundle_size = 0
+            bundle_version: int | None = None
+            if bundle_present:
+                try:
+                    bundle_size = int(bundle_file.stat().st_size)
+                except OSError:
+                    pass
+                bundle_version = self._inspect_bundle_version(bundle_file)
+            item["history_bundle_size"] = bundle_size
+            item["history_bundle_version"] = bundle_version
+            snap_ver = int(item["latest_version"]) if int(item["snapshot_count"]) > 0 else 0
+            latest_ver = max(snap_ver, bundle_version or 0)
+            if latest_ver == 0 and bool(item["index_present"]):
+                latest_ver = 1
+            item["latest_version"] = latest_ver
+            candidates: list[tuple[int, Path]] = []
+            for p in (latest_snap_path, index_file, bundle_file if bundle_present else None):
+                if p is None:
+                    continue
+                try:
+                    candidates.append((int(p.stat().st_mtime), p))
+                except OSError:
+                    continue
+            if candidates:
+                item["mtime"] = max(c[0] for c in candidates)
+            else:
+                try:
+                    item["mtime"] = int(slug_dir.stat().st_mtime)
+                except OSError:
+                    pass
 
         local_drafts: list[dict[str, object]] = []
         local_drafts_truncated = False
@@ -845,12 +918,20 @@ class ArtifactSftpService:
             if local_drafts_truncated:
                 break
 
+        next_action_hint = (
+            f"{legacy_migration_candidates_count} artifact(s) still store duplicate legacy snapshots; "
+            "call artifact_sftp_migrate with dry_run=true to preview compacting them into history.bundle."
+            if legacy_migration_candidates_count > 0
+            else None
+        )
         result = {
             "project_path": str(project),
             "limit": clamped_limit,
             "artifacts_count": len(artifacts),
             "total_artifacts_count": total_artifacts_count,
             "artifacts_truncated": artifacts_truncated,
+            "legacy_migration_candidates_count": legacy_migration_candidates_count,
+            "next_action_hint": next_action_hint,
             "artifacts": artifacts,
             "local_drafts_count": len(local_drafts),
             "local_drafts_truncated": local_drafts_truncated,
@@ -858,6 +939,183 @@ class ArtifactSftpService:
         }
         return ServiceResponse(
             ToolOutput(ok=True, operation="list", exit_code=0, result=result)
+        )
+
+    def migrate(
+        self,
+        *,
+        project_path: str,
+        slug: str | None = None,
+        tool: str | None = None,
+        project: str | None = None,
+        visibility: str | None = None,
+        include_remote: bool = True,
+        dry_run: bool = False,
+        confirm: bool = False,
+        confirm_public: bool = False,
+    ) -> ServiceResponse:
+        """Compact legacy --<v>--<ts>.html snapshots into verified Git history bundles."""
+
+        project_arg = project
+        project_dir = self._project(project_path, "migrate")
+        if isinstance(project_dir, ServiceResponse):
+            return project_dir
+        if slug is not None and not SLUG_RE.fullmatch(slug):
+            return self._error(
+                "migrate", 2, "invalid_slug",
+                "Slug must match the Artifact SFTP slug format.",
+                "Use 1–63 lowercase letters, digits, and single hyphens.",
+            )
+        if tool is not None and tool not in TOOLS:
+            return self._error(
+                "migrate", 2, "invalid_tool",
+                "Tool must be codex, openclaw, or claude.",
+                "Choose one supported runtime namespace or omit the filter.",
+            )
+        if visibility is not None and visibility not in VISIBILITIES:
+            return self._error(
+                "migrate", 2, "invalid_visibility",
+                "Visibility must be private or public.",
+                "Use private or public, or omit to inspect both.",
+            )
+        bound = self._workspace_project(project_dir, "migrate")
+        if isinstance(bound, ServiceResponse):
+            return bound
+        project_id: str | None = project_arg or (bound if tool is None else None)
+        if project_arg and bound and project_arg != bound:
+            return self._error(
+                "migrate", 2, "project_conflict",
+                "The project argument does not match the workspace binding in .artifact-sftp.json.",
+                "Use one value for both, or update the workspace binding deliberately.",
+            )
+        if project_id is not None and not SLUG_RE.fullmatch(project_id):
+            return self._error(
+                "migrate", 2, "invalid_project",
+                "Project must match the Artifact SFTP slug format.",
+                "Use 1–63 lowercase letters, digits, and single hyphens (no leading/trailing hyphen).",
+            )
+        if not dry_run and not confirm:
+            return self._error(
+                "migrate", None, "confirmation_required",
+                "Migration replaces legacy duplicate snapshot files with history.bundle (and updates remote storage when include_remote=true).",
+                "Preview with dry_run=true first, then call again with confirm=true after approval.",
+            )
+        if include_remote and visibility == "public" and not dry_run and not confirm_public:
+            return self._error(
+                "migrate", None, "public_confirmation_required",
+                "Remote migration of public artifacts modifies remote history and removes remote legacy snapshot files.",
+                "Obtain explicit approval and call again with confirm_public=true.",
+            )
+
+        script = self._script("skills/artifact-sftp/scripts/migrate_history.py")
+        if isinstance(script, ServiceResponse):
+            return script
+        argv = [sys.executable, str(script), "--project-path", str(project_dir)]
+        if slug is not None:
+            argv.extend(["--slug", slug])
+        if project_id is not None:
+            argv.extend(["--project", project_id])
+        elif tool is not None:
+            argv.extend(["--tool", tool])
+        if visibility is not None:
+            argv.extend(["--visibility", visibility])
+        if not include_remote:
+            argv.append("--local-only")
+        if dry_run:
+            argv.append("--dry-run")
+        if confirm_public:
+            argv.append("--confirm-public")
+
+        command = self.runner.run(argv, cwd=project_dir, timeout=300)
+        if command.timed_out or command.spawn_error:
+            return self._server_failure("migrate", command)
+
+        raw_stdout = command.stdout.strip()
+        parsed: dict[str, object] | None = None
+        if raw_stdout:
+            try:
+                loaded = json.loads(raw_stdout.splitlines()[-1])
+                if isinstance(loaded, dict):
+                    parsed = loaded
+            except ValueError:
+                parsed = None
+
+        if parsed is None:
+            return self._error(
+                "migrate", command.returncode, "migrate_contract_error",
+                "Migration helper did not return valid structured JSON output.",
+                "Stop and ask the MCP owner to inspect the migration helper before retrying.",
+            )
+
+        if command.returncode == 0 and parsed.get("ok") is True:
+            return ServiceResponse(
+                ToolOutput(ok=True, operation="migrate", exit_code=0, result=parsed)
+            )
+
+        err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else {}
+        err_code = str(err_obj.get("code") or "")
+        err_msg = str(err_obj.get("message") or "")
+        if not err_code:
+            items = parsed.get("items")
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and item.get("status") == "failed":
+                        err_code = str(item.get("error_code") or "remote_operation_failed")
+                        err_msg = str(item.get("error") or "One or more artifacts failed migration.")
+                        break
+        mapping = {
+            "public_confirmation_required": (
+                "public_confirmation_required",
+                err_msg or "Public artifacts require confirm_public=true before remote migration.",
+                "Obtain explicit approval for public artifacts and call again with confirm_public=true.",
+                False,
+            ),
+            "git_missing": (
+                "git_missing",
+                err_msg or "The git CLI is required for artifact history bundles.",
+                "Install git on the MCP host and retry migration.",
+                False,
+            ),
+            "config_or_auth_failed": (
+                "config_or_auth_failed",
+                err_msg or "Artifact SFTP configuration or authentication is not ready.",
+                "Call artifact_sftp_status and stop; an MCP owner must provision the environment out of band.",
+                False,
+            ),
+            "bundle_conflict": (
+                "bundle_conflict",
+                err_msg or "Another publish updated the remote history bundle concurrently.",
+                "Retry migration so it re-syncs the latest remote bundle before removing legacy snapshots.",
+                True,
+            ),
+            "invalid_slug": ("invalid_slug", err_msg or "Invalid slug.", "Correct the slug argument and retry.", False),
+            "invalid_tool": ("invalid_tool", err_msg or "Invalid tool.", "Correct the tool argument and retry.", False),
+            "invalid_project": ("invalid_project", err_msg or "Invalid project.", "Correct the project argument and retry.", False),
+            "invalid_visibility": ("invalid_visibility", err_msg or "Invalid visibility.", "Correct the visibility argument and retry.", False),
+        }
+        code, message, recovery, retryable = mapping.get(
+            err_code,
+            (
+                err_code or "migrate_failed",
+                err_msg or "Legacy snapshot migration failed; unmigrated legacy files were kept intact.",
+                "Inspect the item details, resolve the failure, and retry migration safely.",
+                err_code in {"remote_operation_failed", "bundle_conflict"},
+            ),
+        )
+        return ServiceResponse(
+            ToolOutput(
+                ok=False,
+                operation="migrate",
+                exit_code=command.returncode,
+                result=parsed,
+                error=ErrorDetail(
+                    code=code,
+                    message=message,
+                    retryable=retryable,
+                    recovery=recovery,
+                ),
+            ),
+            is_error=True,
         )
 
     def read(
@@ -1184,11 +1442,102 @@ class ArtifactSftpService:
             return None
         return value
 
+    def _bundle_details(
+        self,
+        value: str,
+        project: Path,
+        namespace: str,
+        visibility: str,
+        slug: str,
+    ) -> dict[str, object] | ServiceResponse:
+        candidate = Path(value)
+        if not candidate.is_absolute() or candidate.is_symlink() or not candidate.is_file():
+            return self._error(
+                "publish", 3, "unsafe_archive_path",
+                "Local history bundle path is missing, unsafe, or not a regular file.",
+                "Use the publishing project's verified docs/artifacts archive.",
+            )
+        try:
+            stat_info = candidate.stat()
+            if stat_info.st_size == 0:
+                return self._error(
+                    "publish", 2, "publish_contract_error",
+                    "Local history bundle is empty (0 bytes).",
+                    "Do not treat an empty bundle as valid history; republish or inspect the bundle helper.",
+                )
+            if stat_info.st_size > MAX_BUNDLE_BYTES:
+                return self._error(
+                    "publish", 2, "oversized_bundle",
+                    f"History bundle size ({stat_info.st_size} bytes) exceeds the 10 MiB safety limit.",
+                    "Artifact history bundles must be 10 MiB or smaller.",
+                )
+        except OSError:
+            return self._error(
+                "publish", 3, "unsafe_archive_path",
+                "Local history bundle path could not be checked safely.",
+                "Use the publishing project's verified docs/artifacts archive.",
+            )
+        try:
+            resolved = candidate.resolve(strict=True)
+            archive_root = (project / "docs/artifacts").resolve(strict=True)
+            relative = resolved.relative_to(archive_root)
+        except (OSError, ValueError):
+            return self._error(
+                "publish", 2, "archive_outside_project",
+                "Resolved history bundle is outside this project's docs/artifacts tree.",
+                "Do not use an arbitrary local path as an Artifact SFTP history bundle.",
+            )
+        if relative.parts != (namespace, visibility, slug, "history.bundle"):
+            return self._error(
+                "publish", 2, "publish_contract_error",
+                "Publisher history bundle identity does not match the requested target.",
+                "Stop and inspect the local project before publishing again.",
+            )
+        return {"path": str(resolved), "size": int(stat_info.st_size)}
+
+    def _inspect_bundle_version(self, bundle_path: Path) -> int | None:
+        if self.plugin_root is None:
+            return None
+        helper = self.plugin_root / "skills/artifact-sftp/scripts/history_bundle.py"
+        if helper.is_symlink() or not helper.is_file():
+            return None
+        env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(Path.home()),
+            "ARTIFACT_SFTP_MCP_CALL": "1",
+        }
+        for key in ("SystemRoot", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        try:
+            completed = subprocess.run(
+                [sys.executable, str(helper), "inspect", str(bundle_path)],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if completed.returncode != 0:
+            return None
+        for line in completed.stdout.splitlines():
+            if line.startswith("version: "):
+                raw_ver = line[len("version: "):].strip()
+                if raw_ver.isdigit():
+                    return int(raw_ver)
+        return None
+
     def _publish_markers(self, stderr: str) -> dict[str, object]:
         markers: dict[str, object] = {}
         for line in stderr.splitlines():
             if match := READ_BACK_RE.fullmatch(line):
                 markers["read_back"] = match.group(1)
+            elif match := HISTORY_BUNDLE_PATH_RE.fullmatch(line):
+                markers["history_bundle"] = match.group(1)
             elif match := SNAPSHOT_PATH_RE.fullmatch(line):
                 markers["snapshot"] = match.group(1)
             elif match := PUBLISHED_RE.fullmatch(line):
@@ -1200,17 +1549,30 @@ class ArtifactSftpService:
             classified = self._project_arg_failure("publish", stderr)
             if classified is not None:
                 return classified
+        if exit_code == 3 and "git CLI is required" in stderr:
+            return self._error(
+                "publish", 3, "git_missing",
+                "The git CLI is required for artifact history bundles but was not found on PATH.",
+                "Install git on the MCP host and retry publishing.",
+            )
         if exit_code == 4 and "shared-origin audit gate" in stderr:
             return self._error(
                 "publish", 4, "external_content_blocked",
                 "The publisher's shared-origin audit gate detected external active content (artifact-audit Dimension 5).",
                 "Rewrite the highlighted source as inline or relative; the gate has no override.",
             )
+        if exit_code == 5 and "concurrent publish conflict" in stderr:
+            return self._error(
+                "publish", 5, "bundle_conflict",
+                "Another publish updated the remote history bundle concurrently; the live index was left unchanged.",
+                "Retry publishing so the publisher re-syncs the latest remote bundle and commits the next version.",
+                retryable=True,
+            )
         mapping = {
             2: ("invalid_input", "Publisher rejected the requested input.", "Correct the tool arguments and retry."),
-            3: ("config_or_auth_failed", "Artifact SFTP configuration or authentication is not ready.", "Call artifact_sftp.status and stop; an MCP owner must provision the environment out of band."),
+            3: ("config_or_auth_failed", "Artifact SFTP configuration or authentication is not ready.", "Call artifact_sftp_status and stop; an MCP owner must provision the environment out of band."),
             4: ("secret_scan_blocked", "Publisher detected a possible secret and blocked upload.", "Remove the secret; the MCP server deliberately does not expose the unsafe override."),
-            5: ("remote_operation_failed", "SFTP upload or remote-state operation failed.", "Check the pinned host and account access. If the slug already exists from another machine: update this project's docs/artifacts copy if it has one (e.g. git pull), otherwise call artifact_sftp.read on it first; then publish again."),
+            5: ("remote_operation_failed", "SFTP upload or remote-state operation failed.", "Check the pinned host and account access. If the slug already exists from another machine: update this project's docs/artifacts copy if it has one (e.g. git pull), otherwise call artifact_sftp_read on it first; then publish again."),
             6: ("served_content_mismatch", "Published content did not pass its verification check.", "Do not share the URL; inspect the host and retry only after resolving the mismatch."),
             7: ("private_exposed", "The requested private artifact was publicly reachable.", "URL withheld. Fix the access policy before publishing another private artifact."),
             8: ("privacy_inconclusive", "Private protection could not be verified conclusively.", "URL withheld. Investigate the access gate rather than assuming privacy."),

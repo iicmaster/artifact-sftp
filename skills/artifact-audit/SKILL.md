@@ -6,7 +6,7 @@ description: Pre-publish and pre-groom quality, security, and integrity auditor 
 # Artifact Pre-Flight & Quality Audit Suite (`artifact-audit`)
 
 The `artifact-audit` skill is an automated quality, security, and integrity gatekeeper for HTML and Markdown artifacts.
-It inspects candidate documents **before** they are published via `artifact_sftp.publish` or during repository maintenance with `artifact-groom`.
+It inspects candidate documents **before** they are published via `artifact_sftp_publish` or during repository maintenance with `artifact-groom`.
 
 By unifying the checks of the DocCraft specialized suite (`thai-prose-craft`, `artifact-curator`, `visual-illustrator`, `doc-synchronizer`) alongside strict security and link hygiene rules, `artifact-audit` ensures every published artifact is executive-ready, syntax-safe, privacy-compliant, and professional.
 
@@ -14,7 +14,7 @@ By unifying the checks of the DocCraft specialized suite (`thai-prose-craft`, `a
 
 ## 1. Mandatory Routing & Invariants
 
-1. **Mandatory Hard Gate (CANNOT BYPASS):** Always run `artifact-audit` before calling `artifact_sftp.publish` on non-trivial documents and during Stage 2 & Stage 5 of `artifact-groom`. Skipping or bypassing this gate is strictly forbidden.
+1. **Mandatory Hard Gate (CANNOT BYPASS):** Always run `artifact-audit` before calling `artifact_sftp_publish` on non-trivial documents and during Stage 2 & Stage 5 of `artifact-groom`. Skipping or bypassing this gate is strictly forbidden.
 2. **Local-First & Non-Destructive:** `artifact-audit` is a read-only diagnostic evaluator. It does not overwrite files without user direction or publish behind the user's back.
 3. **Hard Blocker Gate:** If any **Critical Blockers** (e.g. hardcoded secrets, broken Mermaid syntax, or path traversal links) are detected (🔴 **BLOCK**), publication MUST be halted immediately until remediated.
 4. **Remediation Routing:** When deficiencies are detected, route immediately to the appropriate specialized skill (`thai-prose-craft`, `visual-illustrator`, `artifact-curator`, `doc-synchronizer`) to perform targeted repairs.
@@ -138,13 +138,13 @@ inline chat and pure Markdown.
   - **Manifest Schema:** Validates `plugin.json` against `https://agent-plugins.org/schemas/1.0.0/plugin.schema.json`.
   - **MCP Schema:** Validates `mcp.json` against `https://agent-plugins.org/schemas/1.0.0/mcp.schema.json`.
   - **Skill Frontmatter:** Ensures all skills in `skills/**/SKILL.md` have valid YAML frontmatter (`name` $\le 64$ chars matching directory, `description` $\le 1024$ chars, allowed standard fields).
-  - **MCP-Only Agent Routing:** Confirms `AGENTS.md` and skills mandate `artifact_sftp.*` MCP tools and never leak internal script names (`publish.sh`, `setup.sh`, etc.).
+  - **MCP-Only Agent Routing:** Confirms `AGENTS.md` and skills mandate `artifact_sftp_*` MCP tools and never leak internal script names (`publish.sh`, `setup.sh`, etc.).
   - **Automated Conformance Suite:** Executes `tests/test_agent_plugins.py` (or `pytest tests/test_agent_plugins.py`) to verify zero conformance drift.
 - **Broken Link & Anchor Verification:**
   - Scans all relative links (`./docs/guide.html`) and internal anchor hashes (`#section-3`) to confirm targets exist.
   - Verifies remote URLs are well-formed without trailing typos or bad query strings.
 - **Code & API Parity:**
-  - Matches documented CLI commands, tool names (`artifact_sftp.*`), and function signatures against current codebase files.
+  - Matches documented CLI commands, tool names (`artifact_sftp_*`), and function signatures against current codebase files.
 - **Asset Integrity:**
   - Confirms referenced images, diagrams, or stylesheets exist and are accessible.
 
@@ -193,7 +193,7 @@ VERDICT: 🟡 READY WITH WARNINGS (Recommended to clean prose before publish)
 
 | Verdict | Status | Policy | Agent Action |
 |:---:|:---:|---|---|
-| 🟢 **PASS** | 100% Clean | All 5 dimensions pass; Agent Plugins 1.0.0 conformant; HTML rich diagrams are static sanitized inline SVG, fit-first, and have accessible detail support when needed | Proceed immediately to `artifact_sftp.publish` or complete groom |
+| 🟢 **PASS** | 100% Clean | All 5 dimensions pass; Agent Plugins 1.0.0 conformant; HTML rich diagrams are static sanitized inline SVG, fit-first, and have accessible detail support when needed | Proceed immediately to `artifact_sftp_publish` or complete groom |
 | 🟡 **WARN** | Minor Issues | Non-breaking quality warnings, including a complex diagram over 12 nodes without an Expand Detail / Viewport Lightbox trigger | Show every warning, then follow the visibility approval policy or remediate and re-audit |
 | 🔴 **BLOCK** | Critical Flaws | Secret/dead link, Agent Plugins 1.0.0 non-conformance (invalid schema, frontmatter violations, leaked internal scripts), raw Mermaid in HTML without static SVG, primary overview horizontal scroll, unsafe SVG content, colliding/unnamespaced IDs, or unbadged text collisions and overlapping paths | **HALT PUBLISH.** Route to remediation and re-audit before upload |
 
@@ -220,11 +220,11 @@ When an audit surfaces issues, route the artifact to the specialized skill for a
 ## 5. Seamless Workflow Integration
 
 ### Integration with `artifact-sftp` (Pre-Publish Guard)
-Before executing `artifact_sftp.publish`, run `artifact-audit` on the source file. If verdict is 🔴 **BLOCK**, stop and explain the exact issue to the user.
+Before executing `artifact_sftp_publish`, run `artifact-audit` on the source file. If verdict is 🔴 **BLOCK**, stop and explain the exact issue to the user.
 
 ### Integration with `artifact-groom` (Full Lifecycle Modernization)
 During grooming:
-1. `artifact_sftp.list` discovers existing artifacts and drafts.
+1. `artifact_sftp_list` discovers existing artifacts and drafts.
 2. `artifact-audit` diagnoses all candidates and populates the Grooming Report with concrete quality scores.
 3. User selects candidates -> Specialized skills refactor source -> `artifact-audit` re-verifies (Verifying 🟢 PASS).
-4. `artifact_sftp.publish` uploads the verified, modernized version.
+4. `artifact_sftp_publish` uploads the verified, modernized version.

@@ -263,6 +263,251 @@ class HelperContractTests(unittest.TestCase):
         self.sftp.stat_map = {"": object()}
         self.run_op(["upload", __file__, "/tool/private/slug", "slug--1--x.html"])
 
+    def test_upload_with_dash_skips_snapshot(self):
+        puts = []
+        self.sftp.stat_map = {"": object()}
+        self.sftp.put = lambda local, remote: puts.append(remote)
+        self.run_op(["upload", __file__, "/tool/private/slug", "-"])
+        self.assertEqual(puts, ["/tool/private/slug/index.html.tmp"])
+
+    def test_upload_file_atomic_and_delete_file_idempotent(self):
+        puts, renames, removes, chmods = [], [], [], []
+        self.sftp.stat_map = {"": object()}
+        self.sftp.putfo = lambda flo, remote: puts.append((remote, flo.read()))
+        self.sftp.chmod = lambda p, m: chmods.append((p, m))
+        self.sftp.rename = lambda a, b: (renames.append((a, b)), self.sftp.stat_map.__setitem__(b, types.SimpleNamespace(st_size=len(puts[-1][1]))))
+        self.sftp.remove = lambda p: removes.append(p)
+        self.run_op(["upload_file", __file__, "/_history/tool/private/slug.bundle"])
+        self.assertEqual(len(puts), 1)
+        tmp_name = puts[0][0]
+        self.assertTrue(tmp_name.startswith("/_history/tool/private/slug.bundle.tmp."))
+        self.assertEqual(chmods, [(tmp_name, 0o600)])
+        self.assertEqual(renames, [(tmp_name, "/_history/tool/private/slug.bundle")])
+        self.run_op(["delete_file", "/_history/tool/private/slug.bundle"])
+        self.assertIn("/_history/tool/private/slug.bundle", removes)
+
+        # ENOENT on delete_file -> idempotent exit 0
+        self.sftp.remove = lambda p: (_ for _ in ()).throw(IOError(errno.ENOENT, "No such file or directory"))
+        self.run_op(["delete_file", "/_history/tool/private/missing.bundle"])
+
+        # EACCES on delete_file -> exit 4
+        self.sftp.remove = lambda p: (_ for _ in ()).throw(IOError(errno.EACCES, "Permission denied"))
+        self.assert_exit(["delete_file", "/_history/tool/private/denied.bundle"], 4)
+
+    def test_upload_file_backup_swap_restores_original_on_rename_failure(self):
+        target = "/_history/tool/private/existing.bundle"
+        files = {target: b"OLD_BUNDLE_DATA"}
+        self.sftp.stat_map = {"": object(), target: types.SimpleNamespace(st_size=len(files[target]))}
+        removes = []
+
+        def _putfo(flo, remote):
+            data = flo.read()
+            files[remote] = data
+            self.sftp.stat_map[remote] = types.SimpleNamespace(st_size=len(data))
+
+        def _stat(p):
+            if p not in self.sftp.stat_map:
+                raise IOError(errno.ENOENT, "No such file or directory")
+            return self.sftp.stat_map[p]
+
+        def _rename(src, dst):
+            if ".tmp." in src and dst == target:
+                raise IOError("simulated rename failure")
+            files[dst] = files.pop(src)
+            self.sftp.stat_map[dst] = self.sftp.stat_map.pop(src)
+
+        self.sftp.putfo = _putfo
+        self.sftp.stat = _stat
+        self.sftp.rename = _rename
+        self.sftp.remove = lambda p: (removes.append(p), files.pop(p, None), self.sftp.stat_map.pop(p, None))
+        self.sftp.posix_rename = lambda a, b: (_ for _ in ()).throw(IOError("unsupported"))
+
+        with self.assertRaises(IOError):
+            self.run_op(["upload_file", __file__, target])
+        # Original bundle must be restored and never deleted prior to install
+        self.assertEqual(files.get(target), b"OLD_BUNDLE_DATA")
+        self.assertNotIn(target, removes)
+        self.assertEqual([k for k in files if ".tmp." in k or ".bak." in k], [])
+
+    def test_upload_file_prefers_posix_rename_and_rejects_bad_rfile(self):
+        posix_renames = []
+        file_len = os.path.getsize(__file__)
+        self.sftp.stat_map = {"": object()}
+        self.sftp.putfo = lambda flo, remote: None
+        self.sftp.posix_rename = lambda a, b: (posix_renames.append((a, b)), self.sftp.stat_map.__setitem__(b, types.SimpleNamespace(st_size=file_len)))
+        self.run_op(["upload_file", __file__, "/_history/tool/private/slug.bundle"])
+        self.assertEqual(len(posix_renames), 1)
+        self.assertTrue(posix_renames[0][0].startswith("/_history/tool/private/slug.bundle.tmp."))
+        self.assertEqual(posix_renames[0][1], "/_history/tool/private/slug.bundle")
+        self.assert_exit(["upload_file", __file__, "/_history/../evil.bundle"], 2)
+        self.assert_exit(["delete_file", "/_history/dir/"], 2)
+
+    def test_acquire_renew_and_release_lock_enforce_exclusivity_and_fencing(self):
+        import io as _io
+        import time as _time
+
+        lockdir = "/_history/tool/private/slug.lock"
+        dirs = {""}
+        files = {}
+        self.sftp.stat_map = {"": object()}
+
+        def _stat(p):
+            if p in dirs or p in files:
+                return types.SimpleNamespace(st_size=len(files[p]) if p in files else 0, st_mtime=int(_time.time()))
+            raise IOError(errno.ENOENT, "No such file or directory")
+
+        def _mkdir(p):
+            if p in dirs:
+                raise IOError(errno.EEXIST, "exists")
+            dirs.add(p)
+
+        def _listdir(p):
+            if p not in dirs:
+                raise IOError(errno.ENOENT, "missing")
+            prefix = p.rstrip("/") + "/"
+            out = set()
+            for k in list(files) + list(dirs):
+                if k.startswith(prefix):
+                    out.add(k[len(prefix):].split("/", 1)[0])
+            return sorted(out)
+
+        def _rename(src, dst):
+            if src not in dirs and src not in files:
+                raise IOError(errno.ENOENT, "missing")
+            if dst in dirs or dst in files:
+                raise IOError(errno.EEXIST, "exists")
+            if src in dirs:
+                dirs.remove(src)
+                dirs.add(dst)
+                prefix = src.rstrip("/") + "/"
+                for k in [k for k in list(files) if k.startswith(prefix)]:
+                    files[dst.rstrip("/") + "/" + k[len(prefix):]] = files.pop(k)
+            else:
+                files[dst] = files.pop(src)
+
+        def _putfo(flo, p):
+            files[p] = flo.read()
+
+        def _getfo(p, flo):
+            if p not in files:
+                raise IOError(errno.ENOENT, "missing")
+            flo.write(files[p])
+
+        def _open(p, mode="r"):
+            if mode == "r+" and p not in files:
+                raise IOError(errno.ENOENT, "missing")
+
+            class _Handle:
+                def __enter__(self_h):
+                    return self_h
+
+                def __exit__(self_h, *exc):
+                    return False
+
+                def write(self_h, data):
+                    files[p] = data
+
+            return _Handle()
+
+        def _remove(p):
+            if p not in files:
+                raise IOError(errno.ENOENT, "missing")
+            files.pop(p)
+
+        def _rmdir(p):
+            if p not in dirs:
+                raise IOError(errno.ENOENT, "missing")
+            if _listdir(p):
+                raise IOError(errno.ENOTEMPTY, "directory not empty")
+            dirs.remove(p)
+
+        self.sftp.stat = _stat
+        self.sftp.mkdir = _mkdir
+        self.sftp.listdir = _listdir
+        self.sftp.rename = _rename
+        self.sftp.putfo = _putfo
+        self.sftp.getfo = _getfo
+        self.sftp.open = _open
+        self.sftp.remove = _remove
+        self.sftp.rmdir = _rmdir
+
+        # First acquire succeeds via stage + rename
+        out = _io.StringIO()
+        self.run_op(["acquire_lock", lockdir, "tok-A"], stdout=out)
+        t_acq = int(out.getvalue().strip())
+        self.assertIn(lockdir, dirs)
+        self.assertIn(lockdir + "/owner.tok-A", files)
+        self.assertEqual([d for d in dirs if ".stage." in d], [])
+
+        # Second acquire conflicts (exit 5) and cleans up stage dir
+        self.assert_exit(["acquire_lock", lockdir, "tok-B"], 5)
+        self.assertEqual([d for d in dirs if ".stage." in d], [])
+
+        # Renew succeeds while fresh and returns updated epoch
+        out_r = _io.StringIO()
+        self.run_op(["renew_lock", lockdir, "tok-A", str(t_acq)], stdout=out_r)
+        self.assertGreaterEqual(int(out_r.getvalue().strip()), t_acq)
+
+        # Renew fails closed once local lease age >= 270s
+        self.assert_exit(["renew_lock", lockdir, "tok-A", str(int(_time.time()) - 275)], 5)
+
+        # Wrong-token release leaves lock intact via POSIX ENOTEMPTY
+        self.run_op(["release_lock", lockdir, "tok-B"])
+        self.assertIn(lockdir, dirs)
+        self.assertIn(lockdir + "/owner.tok-A", files)
+
+        # Matching release cleans up lock + owner; re-release is idempotent
+        self.run_op(["release_lock", lockdir, "tok-A"])
+        self.assertNotIn(lockdir, dirs)
+        self.assertNotIn(lockdir + "/owner.tok-A", files)
+        self.run_op(["release_lock", lockdir, "tok-A"])
+
+        # Expired owner.* (>300s) is reclaimed cleanly; fresh lock is refused
+        old_epoch = int(_time.time()) - 600
+        dirs.add(lockdir)
+        files[lockdir + "/owner.dead"] = f"{old_epoch:010d}:dead\n".encode("utf-8")
+        self.run_op(["acquire_lock", lockdir, "new-owner"])
+        self.assertIn(lockdir + "/owner.new-owner", files)
+        self.assertNotIn(lockdir + "/owner.dead", files)
+        self.assert_exit(["acquire_lock", lockdir, "impostor"], 5)
+
+        # Renew for lost token does NOT recreate owner file inside new owner's lock
+        self.assert_exit(["renew_lock", lockdir, "tok-A", str(int(_time.time()))], 5)
+        self.assertNotIn(lockdir + "/owner.tok-A", files)
+        self.assertIn(lockdir + "/owner.new-owner", files)
+
+        # Legacy expired nonce file is reclaimed cleanly
+        files.pop(lockdir + "/owner.new-owner")
+        files[lockdir + "/nonce"] = f"{old_epoch}:legacy-proc\n".encode("utf-8")
+        self.run_op(["acquire_lock", lockdir, "after-legacy"])
+        self.assertIn(lockdir + "/owner.after-legacy", files)
+        self.assertNotIn(lockdir + "/nonce", files)
+
+        # Empty abandoned lock dir (crash between rm and rmdir) is reclaimed cleanly
+        files.pop(lockdir + "/owner.after-legacy")
+        self.run_op(["acquire_lock", lockdir, "after-empty"])
+        self.assertIn(lockdir + "/owner.after-empty", files)
+
+    def test_get_rejects_oversized_remote_bundle_before_transfer(self):
+        self.sftp.stat_map = {
+            "/_history/tool/private/huge.bundle": types.SimpleNamespace(st_size=self.helper.MAX_BUNDLE_BYTES + 1)
+        }
+        called = []
+        self.sftp.get = lambda r, l: called.append((r, l))
+        self.assert_exit(["get", "/_history/tool/private/huge.bundle", "/tmp/x"], 4)
+        self.assertEqual(called, [])
+
+    def test_upload_file_rejects_oversized_and_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            big = os.path.join(tmp, "big.bundle")
+            with open(big, "wb") as handle:
+                handle.seek(self.helper.MAX_BUNDLE_BYTES)
+                handle.write(b"\x00")
+            self.assert_exit(["upload_file", big, "/_history/tool/private/big.bundle"], 4)
+            sym = os.path.join(tmp, "sym.bundle")
+            os.symlink(big, sym)
+            self.assert_exit(["upload_file", sym, "/_history/tool/private/sym.bundle"], 4)
+
     # ---- usage / unknown op / guard ----
 
     def test_usage_exits_2(self):

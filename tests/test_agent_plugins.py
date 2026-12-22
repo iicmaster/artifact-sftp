@@ -34,12 +34,12 @@ SKILL_FIELDS = {
 }
 MCP_SERVER_FIELDS = {"type", "command", "cwd", "env"}
 MCP_ONLY_SKILLS = {
-    "artifact-sftp": "artifact_sftp.publish",
-    "artifact-sftp-read": "artifact_sftp.read",
-    "artifact-sftp-setup": "artifact_sftp.status",
-    "artifact-groom": "artifact_sftp.list",
+    "artifact-sftp": "artifact_sftp_publish",
+    "artifact-sftp-read": "artifact_sftp_read",
+    "artifact-sftp-setup": "artifact_sftp_status",
+    "artifact-groom": "artifact_sftp_list",
 }
-INTERNAL_SCRIPT_NAMES = {"publish.sh", "read-artifact.sh", "setup.sh", "setup-wizard.sh"}
+INTERNAL_SCRIPT_NAMES = {"publish.sh", "read-artifact.sh", "setup.sh", "setup-wizard.sh", "history_bundle.py", "migrate_history.py"}
 PLUGIN_NAME_RE = re.compile(r"^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 SKILL_NAME_RE = re.compile(r"^(?!.*--)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 
@@ -218,7 +218,7 @@ def check_mcp_only_agent_routing() -> None:
     if policy_path.is_symlink() or not policy_path.is_file():
         fail("root AGENTS.md must be a regular MCP-only agent policy")
     policy = policy_path.read_text(encoding="utf-8")
-    if "MCP-only" not in policy or "artifact_sftp.*" not in policy:
+    if "MCP-only" not in policy or "artifact_sftp_*" not in policy:
         fail("root AGENTS.md must require artifact_sftp MCP-only routing")
 
     for skill_name, required_tool in MCP_ONLY_SKILLS.items():
@@ -231,6 +231,22 @@ def check_mcp_only_agent_routing() -> None:
         leaked = sorted(name for name in INTERNAL_SCRIPT_NAMES if name in content)
         if leaked:
             fail(f"{skill_path.relative_to(ROOT)} must not teach direct internal scripts: {leaked}")
+
+    retired_tool_re = re.compile(r"\bartifact_sftp\.(?:status|setup|publish|unpublish|read|list|migrate)\b")
+    checked_docs = [
+        ROOT / "AGENTS.md",
+        ROOT / "README.md",
+        ROOT / "README.th.md",
+        ROOT / "docs/setup.md",
+        ROOT / "docs/plans/r2-provisioning-runbook.md",
+        *sorted((ROOT / "skills").glob("*/SKILL.md")),
+        *sorted((ROOT / "skills").glob("*/references/*.md")),
+    ]
+    for doc_path in checked_docs:
+        doc_text = doc_path.read_text(encoding="utf-8")
+        stale = sorted(set(retired_tool_re.findall(doc_text)))
+        if stale:
+            fail(f"{doc_path.relative_to(ROOT)} references retired dotted MCP tool name(s): {stale}")
 
 
 def test_manifest_conformance() -> None:
