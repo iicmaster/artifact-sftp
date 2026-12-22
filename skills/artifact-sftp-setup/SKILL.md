@@ -3,11 +3,10 @@ name: artifact-sftp-setup
 description: Check and bootstrap Artifact SFTP / Cloudflare R2 (S3) configuration readiness through MCP, and guide owner-side SFTP-to-R2 migration (never soliciting or relaying secrets in chat). ใช้เมื่อต้องตรวจสอบความพร้อม ตั้งค่า R2 เตรียมไฟล์คอนฟิก หรือขอคำแนะนำย้ายจาก SFTP ไป R2 สำหรับ artifact-sftp
 ---
 
-# Artifact SFTP provisioning boundary — MCP-only & Scaffolding
+# Artifact SFTP provisioning boundary — MCP-only
 
-This skill checks configuration readiness and scaffolds boilerplate configuration files for the
-environment owner. It separates **Configuration Structure** (automated/public) from **Secret Values**
-(user-only).
+This skill checks configuration readiness and reports the owner-side provisioning boundary
+without writing configuration files or handling secrets.
 
 Host discoverability and configuration readiness are separate. If the host does not list
 `artifact_sftp_status` at all, report `artifact_sftp MCP is not available` and stop; do not
@@ -23,27 +22,13 @@ an agent can call this skill.
    operation. This proves the local prerequisites and a bounded, no-write SFTP preflight;
    it does not publish, change configuration, create an artifact archive, or change remote
    state. The implementation may create and remove secure temporary files while authenticating.
-3. If `local_ready: false` (fresh machine or missing configuration):
-   - **Proactively scaffold the configuration template:** Create `$HOME/.config/artifact-sftp/`
-     (directory mode `0700`) and generate `$HOME/.config/artifact-sftp/config` (file mode `0600`)
-     with standard placeholder keys:
-     ```bash
-     SFTP_HOST=your-sftp-host.com
-     SFTP_USER=your-username
-     SFTP_PORT=22
-     REMOTE_DIR=/path/to/remote/upload
-     PUBLIC_BASE_URL=https://artifacts.yourdomain.com
-     DEFAULT_TOOL=codex
-
-     # Set exactly one authentication method:
-     SFTP_PASS=YOUR_PASSWORD_HERE
-     # SSH_KEY=/path/to/private/key
-     # OP_KEY_REF=op://vault/item/private-key
-     ```
-   - Inform the user that the configuration template has been scaffolded at `$HOME/.config/artifact-sftp/config`
-     with secure permissions (`0600`), and instruct them to open the file directly to fill in their SFTP credentials.
-   - Do NOT force the user to execute manual interactive setup wizards or terminal question loops.
-   - Do NOT ask for, receive, or relay passwords, private keys, or secrets in chat.
+3. If `local_ready: false` (fresh machine or missing configuration), call
+   `artifact_sftp_setup` with `verify_connection: true` to receive its structured boundary,
+   preserve only its safe redacted diagnostics, point the environment owner to
+   [the fresh-machine setup checklist](../../docs/setup.md), and **stop**.
+   - Do NOT create, edit, or inspect `$HOME/.config/artifact-sftp/config` or `known_hosts`.
+   - Do NOT execute bundled setup scripts, shell wizards, or credentialed commands.
+   - Do NOT ask for, receive, or relay passwords, Cloudflare tokens, private keys, or secrets in chat.
 4. If `local_ready: true` but `ready: false`, the stored configuration exists but the requested
    no-write SFTP preflight failed. Call `artifact_sftp_setup` with
    `verify_connection: true`, preserve only its safe error code, and stop.

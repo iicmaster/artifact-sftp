@@ -10,7 +10,7 @@ Operations:
   inspect       BUNDLE
   commit        HTML OUT_BUNDLE VERSION TIMESTAMP [EXISTING_BUNDLE]
   extract       BUNDLE VERSION_OR_LATEST OUT_HTML
-  import-series MANIFEST_JSON OUT_BUNDLE [EXISTING_BUNDLE]
+  import-series MANIFEST_JSON OUT_BUNDLE [EXISTING_BUNDLE ...]
 
 Exit codes:
   0 ok | 2 usage error | 4 failed/rejected | 10 outside the MCP adapter
@@ -331,7 +331,7 @@ def op_commit(
         head_sha = rev_res.stdout.decode("utf-8", errors="replace").strip()
 
         tmp_bundle = tmp_root / "out.bundle"
-        bundle_res = _run_git(git_bin, ["bundle", "create", str(tmp_bundle), BRANCH_REF], cwd=repo_dir, env=env)
+        bundle_res = _run_git(git_bin, ["bundle", "create", str(tmp_bundle), "HEAD", BRANCH_REF], cwd=repo_dir, env=env)
         if bundle_res.returncode != 0:
             _fail(f"git bundle create failed: {bundle_res.stderr.decode('utf-8', errors='replace').strip()}")
 
@@ -485,7 +485,11 @@ def _read_blob_from_commit(
     return data
 
 
-def op_import_series(manifest_arg: str, out_bundle_arg: str, existing_bundle_arg: str | None = None) -> None:
+def op_import_series(
+    manifest_arg: str,
+    out_bundle_arg: str,
+    existing_bundle_args: str | list[str] | tuple[str, ...] | None = None,
+) -> None:
     git_bin = _require_git()
     manifest_path = _validate_regular_input(manifest_arg, "manifest json", MAX_HTML_BYTES)
     out_bundle = _validate_output_target(out_bundle_arg, "output bundle")
@@ -497,11 +501,26 @@ def op_import_series(manifest_arg: str, out_bundle_arg: str, existing_bundle_arg
     if not isinstance(raw_manifest, list):
         _fail("manifest json must be a JSON array", EXIT_USAGE)
 
-    existing_bundle: Path | None = None
-    if existing_bundle_arg and existing_bundle_arg != "-":
-        existing_bundle = _validate_regular_input(existing_bundle_arg, "existing bundle", MAX_BUNDLE_BYTES)
+    raw_seeds: list[str]
+    if existing_bundle_args is None:
+        raw_seeds = []
+    elif isinstance(existing_bundle_args, str):
+        raw_seeds = [existing_bundle_args]
+    else:
+        raw_seeds = list(existing_bundle_args)
 
-    merged: dict[int, tuple[int, str, bytes]] = {}
+    existing_bundles: list[Path] = []
+    seen_seed_paths: set[Path] = set()
+    for seed_arg in raw_seeds:
+        if not seed_arg or seed_arg == "-":
+            continue
+        validated = _validate_regular_input(seed_arg, "existing bundle", MAX_BUNDLE_BYTES)
+        resolved_seed = validated.resolve()
+        if resolved_seed not in seen_seed_paths:
+            seen_seed_paths.add(resolved_seed)
+            existing_bundles.append(validated)
+
+    merged: dict[int, tuple[int, str, bytes, str]] = {}
     for entry in raw_manifest:
         if not isinstance(entry, dict):
             _fail("manifest entry must be an object", EXIT_USAGE)
@@ -514,13 +533,22 @@ def op_import_series(manifest_arg: str, out_bundle_arg: str, existing_bundle_arg
             _fail(f"invalid manifest timestamp for v{ver_raw}", EXIT_USAGE)
         if not isinstance(path_raw, str) or not path_raw:
             _fail(f"invalid manifest path for v{ver_raw}", EXIT_USAGE)
-        _iso_git_date(ts_raw)
+        ts_clean = ts_raw.strip()
+        _iso_git_date(ts_clean)
         html_path = _validate_regular_input(path_raw, f"snapshot v{ver_raw}", MAX_HTML_BYTES)
         with open(html_path, "rb") as handle:
             html_bytes = handle.read(MAX_HTML_BYTES + 1)
         if len(html_bytes) > MAX_HTML_BYTES:
             _fail(f"snapshot v{ver_raw} exceeds {MAX_HTML_BYTES} byte safety ceiling")
-        merged[ver_raw] = (ver_raw, ts_raw.strip(), html_bytes)
+        digest = hashlib.sha256(html_bytes).hexdigest()
+        existing_entry = merged.get(ver_raw)
+        if existing_entry is not None:
+            if existing_entry[3] != digest:
+                _fail(f"conflicting duplicate version v{ver_raw} in manifest")
+            if ts_clean < existing_entry[1]:
+                merged[ver_raw] = (ver_raw, ts_clean, html_bytes, digest)
+        else:
+            merged[ver_raw] = (ver_raw, ts_clean, html_bytes, digest)
 
     with tempfile.TemporaryDirectory(prefix="artifact-bundle-import-") as tmp:
         tmp_root = Path(tmp)
@@ -528,14 +556,23 @@ def op_import_series(manifest_arg: str, out_bundle_arg: str, existing_bundle_arg
         home_dir.mkdir()
         base_env = _git_env(home_dir)
 
-        if existing_bundle is not None:
-            ex_dir = tmp_root / "existing-repo"
+        for idx, existing_bundle in enumerate(existing_bundles):
+            ex_dir = tmp_root / f"existing-repo-{idx}"
             ex_dir.mkdir()
             _init_repo(git_bin, ex_dir, base_env)
             _verify_and_fetch_bundle(git_bin, ex_dir, existing_bundle, base_env)
-            # Existing bundle entries win on duplicate version so already-committed history stays immutable.
             for ver, ts, data in _extract_version_entries(git_bin, ex_dir, base_env):
-                merged[ver] = (ver, ts, data)
+                digest = hashlib.sha256(data).hexdigest()
+                existing_entry = merged.get(ver)
+                if existing_entry is not None:
+                    if existing_entry[3] != digest:
+                        _fail(
+                            f"conflicting history for v{ver}: existing bundle differs from incoming snapshot/bundle"
+                        )
+                    # Keep the immutable bundle timestamp when bytes are identical.
+                    merged[ver] = (ver, ts, data, digest)
+                else:
+                    merged[ver] = (ver, ts, data, digest)
 
         if not merged:
             _fail("no versions available to import into bundle", EXIT_USAGE)
@@ -546,7 +583,7 @@ def op_import_series(manifest_arg: str, out_bundle_arg: str, existing_bundle_arg
         repo_dir = tmp_root / "build-repo"
         repo_dir.mkdir()
         _init_repo(git_bin, repo_dir, base_env)
-        for ver, ts, data in ordered:
+        for ver, ts, data, digest in ordered:
             commit_date = _iso_git_date(ts)
             env = _git_env(home_dir, commit_date=commit_date)
             target = repo_dir / "index.html"
@@ -559,10 +596,10 @@ def op_import_series(manifest_arg: str, out_bundle_arg: str, existing_bundle_arg
             commit_res = _run_git(git_bin, ["commit", "-q", "--allow-empty", "-m", f"v{ver} {ts}"], cwd=repo_dir, env=env)
             if commit_res.returncode != 0:
                 _fail(f"git commit failed for v{ver}: {commit_res.stderr.decode('utf-8', errors='replace').strip()}")
-            expected_hashes[ver] = hashlib.sha256(data).hexdigest()
+            expected_hashes[ver] = digest
 
         tmp_bundle = tmp_root / "out.bundle"
-        bundle_res = _run_git(git_bin, ["bundle", "create", str(tmp_bundle), BRANCH_REF], cwd=repo_dir, env=base_env)
+        bundle_res = _run_git(git_bin, ["bundle", "create", str(tmp_bundle), "HEAD", BRANCH_REF], cwd=repo_dir, env=base_env)
         if bundle_res.returncode != 0:
             _fail(f"git bundle create failed: {bundle_res.stderr.decode('utf-8', errors='replace').strip()}")
 
@@ -616,10 +653,10 @@ def _dispatch() -> None:
             _fail("usage: history_bundle.py extract <bundle> <version|latest> <out_html>", EXIT_USAGE)
         op_extract(sys.argv[2], sys.argv[3], sys.argv[4])
     elif op == "import-series":
-        if len(sys.argv) not in (4, 5):
-            _fail("usage: history_bundle.py import-series <manifest_json> <out_bundle> [existing_bundle]", EXIT_USAGE)
-        existing = sys.argv[4] if len(sys.argv) == 5 else None
-        op_import_series(sys.argv[2], sys.argv[3], existing)
+        if len(sys.argv) < 4:
+            _fail("usage: history_bundle.py import-series <manifest_json> <out_bundle> [existing_bundle ...]", EXIT_USAGE)
+        existing_list = sys.argv[4:] if len(sys.argv) > 4 else None
+        op_import_series(sys.argv[2], sys.argv[3], existing_list)
     else:
         _fail(f"unknown op: {op}", EXIT_USAGE)
 

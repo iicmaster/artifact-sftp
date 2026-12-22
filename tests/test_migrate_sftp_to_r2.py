@@ -108,6 +108,11 @@ class InMemoryS3:
     def head_object(self, key: str) -> bool:
         return key in self.objects
 
+    def head_object_etag(self, key: str) -> str | None:
+        if key not in self.objects:
+            return None
+        return self.objects[key][1]
+
     def get_object_with_etag(self, key: str, max_bytes: int = 10 * 1024 * 1024) -> tuple[bytes | None, str | None]:
         if key not in self.objects:
             return None, None
@@ -129,7 +134,7 @@ class InMemoryS3:
         cache_control: str = "private, no-store",
         if_match: str | None = None,
         if_none_match: str | None = None,
-    ) -> None:
+    ) -> str:
         self.put_log.append(("conditional", key, {"if_match": if_match, "if_none_match": if_none_match}))
         if self.conflict_next:
             self.conflict_next = False
@@ -138,7 +143,9 @@ class InMemoryS3:
             raise SystemExit(5)
         if if_match and (key not in self.objects or self.objects[key][1] != if_match):
             raise SystemExit(5)
-        self.objects[key] = (data, self._next_etag())
+        et = self._next_etag()
+        self.objects[key] = (data, et)
+        return et
 
     def put_object(
         self,
@@ -149,6 +156,37 @@ class InMemoryS3:
     ) -> None:
         self.put_log.append(("put", key, {"content_type": content_type, "cache_control": cache_control}))
         self.objects[key] = (data, self._next_etag())
+
+    def publish_bundle_and_index(
+        self,
+        bundle_key: str,
+        bundle_bytes: bytes,
+        bundle_cond: str,
+        index_key: str,
+        index_bytes: bytes,
+        index_cond: str,
+        visibility: str = "private",
+    ) -> str:
+        b_if_none = "*" if bundle_cond == "*" else None
+        b_if_match = None if bundle_cond == "*" else bundle_cond
+        new_et = self.put_object_conditional(
+            bundle_key, bundle_bytes,
+            content_type="application/octet-stream",
+            cache_control="private, no-store",
+            if_match=b_if_match,
+            if_none_match=b_if_none,
+        )
+        i_if_none = "*" if index_cond == "*" else None
+        i_if_match = None if index_cond == "*" else index_cond
+        cache_control = "public, max-age=300" if visibility == "public" else "private, no-cache"
+        self.put_object_conditional(
+            index_key, index_bytes,
+            content_type="text/html; charset=utf-8",
+            cache_control=cache_control,
+            if_match=i_if_match,
+            if_none_match=i_if_none,
+        )
+        return new_et
 
 
 class MigrateSftpToR2Tests(unittest.TestCase):
@@ -279,13 +317,14 @@ class MigrateSftpToR2Tests(unittest.TestCase):
             self.assertEqual(item["versions_imported"], [1, 2])
             self.assertFalse(item["source_deleted"])
 
-            # Verify bundle uploaded FIRST with If-None-Match: *, then index.html ONLY
+            # Verify bundle uploaded FIRST with If-None-Match: *, then index.html ONLY with If-None-Match: *
             self.assertEqual(len(s3.put_log), 2)
             self.assertEqual(s3.put_log[0][0], "conditional")
             self.assertEqual(s3.put_log[0][1], "_history/apollo/private/report.bundle")
             self.assertEqual(s3.put_log[0][2]["if_none_match"], "*")
-            self.assertEqual(s3.put_log[1][0], "put")
+            self.assertEqual(s3.put_log[1][0], "conditional")
             self.assertEqual(s3.put_log[1][1], "apollo/private/report/index.html")
+            self.assertEqual(s3.put_log[1][2]["if_none_match"], "*")
             self.assertEqual(sorted(s3.objects.keys()), [
                 "_history/apollo/private/report.bundle",
                 "apollo/private/report/index.html",
@@ -369,6 +408,37 @@ class MigrateSftpToR2Tests(unittest.TestCase):
             self.assertTrue(json.loads(out_ok)["items"][0]["source_deleted"])
             self.assertNotIn("/srv/codex/private/slug1/index.html", fs.files)
             self.assertNotIn("/srv/_history/codex/private/slug1.bundle", fs.files)
+
+    def test_version_conflict_and_symlinked_mirror_slug_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_cfg, dst_cfg, _, _ = self._base_configs(root, target_v2=True)
+            fs = FakeSftpFS({
+                "/srv/codex/private/dup/dup--1--20260801T000000Z.html": b"<html>a</html>",
+                "/srv/codex/private/dup/dup--1--20260801T010000Z.html": b"<html>b</html>",
+                "/srv/codex/private/dup/index.html": b"<html>b</html>",
+            })
+            s3 = InMemoryS3()
+            rc, out, _ = self._run_main([
+                "--source-config", str(src_cfg),
+                "--target-config", str(dst_cfg),
+                "--target-project", "apollo",
+                "--json",
+            ], fs, s3)
+            self.assertEqual(rc, 5)
+            self.assertEqual(json.loads(out)["items"][0]["error_code"], "version_conflict")
+            self.assertEqual(s3.objects, {})
+
+            # Symlinked slug directory outside project is rejected
+            mirror_proj = root / "mirror-proj"
+            outside = root / "outside"
+            outside.mkdir()
+            sym_parent = mirror_proj / "docs/artifacts/apollo/private"
+            sym_parent.mkdir(parents=True)
+            (sym_parent / "report").symlink_to(outside)
+            with self.assertRaisesRegex(RuntimeError, "refusing symlinked local mirror path"):
+                mig._atomic_mirror(mirror_proj, "apollo", "private", "report", b"idx", b"bnd")
+            self.assertEqual(list(outside.iterdir()), [])
 
 
 if __name__ == "__main__":

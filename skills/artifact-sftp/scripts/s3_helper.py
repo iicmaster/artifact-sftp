@@ -6,10 +6,12 @@ Reads configuration strictly from ~/.config/artifact-sftp/config (0600) so secre
 
 Operations:
   exists RKEY
+  head_etag RKEY
   upload LOCAL RPATH [VERSIONED_NAME] [VISIBILITY]
   get RKEY LOCAL
   get_bundle RKEY LOCAL
   put_bundle LOCAL RKEY [IF_MATCH_OR_STAR]
+  publish_pair BUNDLE_LOCAL BUNDLE_KEY BUNDLE_COND INDEX_LOCAL INDEX_KEY INDEX_COND [VISIBILITY]
   delete RPATH
   delete_key RKEY
   list RBASE
@@ -263,6 +265,17 @@ class S3Client:
         # that distinction before it may treat a slug as absent.
         _fail(f"S3 HEAD failed ({status}): {resp_body.decode('utf-8', errors='replace')}", EXIT_FAILED)
 
+    def head_object_etag(self, key):
+        status, resp_body, resp_headers = self._request("HEAD", key)
+        if status == 200:
+            etag = _header_value(resp_headers, "ETag")
+            if not etag:
+                _fail(f"S3 HEAD returned 200 without ETag for {key}", EXIT_FAILED)
+            return etag
+        if status == 404:
+            return None
+        _fail(f"S3 HEAD failed ({status}): {resp_body.decode('utf-8', errors='replace')}", EXIT_FAILED)
+
     def put_object(self, key, data, content_type="text/html; charset=utf-8", cache_control="private, no-cache"):
         headers = {
             "Content-Type": content_type,
@@ -310,7 +323,7 @@ class S3Client:
             headers["If-Match"] = if_match
         if if_none_match:
             headers["If-None-Match"] = if_none_match
-        status, resp_body, _ = self._request("PUT", key, headers=headers, body=data, timeout=timeout)
+        status, resp_body, resp_headers = self._request("PUT", key, headers=headers, body=data, timeout=timeout)
         if status in (409, 412):
             _fail(
                 f"S3 conditional PUT conflict ({status}): {resp_body.decode('utf-8', errors='replace')}",
@@ -318,6 +331,69 @@ class S3Client:
             )
         if status not in (200, 204):
             _fail(f"S3 PUT failed ({status}): {resp_body.decode('utf-8', errors='replace')}")
+        return _header_value(resp_headers, "ETag")
+
+    def publish_bundle_and_index(
+        self,
+        bundle_key,
+        bundle_bytes,
+        bundle_cond,
+        index_key,
+        index_bytes,
+        index_cond,
+        visibility="private",
+        max_index_retries=3,
+        _hook=None,
+    ):
+        """Conditionally commit bundle and index.html so a stale index cannot win."""
+        bundle_if_none = "*" if bundle_cond == "*" else None
+        bundle_if_match = None if bundle_cond == "*" else bundle_cond
+        new_bundle_etag = self.put_object_conditional(
+            bundle_key,
+            bundle_bytes,
+            content_type="application/octet-stream",
+            cache_control="private, no-store",
+            if_match=bundle_if_match,
+            if_none_match=bundle_if_none,
+        )
+        if not new_bundle_etag:
+            new_bundle_etag = self.head_object_etag(bundle_key)
+        if not new_bundle_etag:
+            _fail(f"S3 bundle PUT returned no ETag for {bundle_key}", EXIT_FAILED)
+
+        if _hook is not None:
+            _hook("after_bundle_put")
+
+        index_cache = "public, max-age=300" if visibility == "public" else "private, no-cache"
+        cur_index_cond = index_cond or "*"
+        for _attempt in range(max_index_retries):
+            if self.head_object_etag(bundle_key) != new_bundle_etag:
+                _fail("concurrent publish superseded bundle before index write", EXIT_CONFLICT)
+            if _hook is not None:
+                _hook("before_index_put")
+            idx_if_none = "*" if cur_index_cond == "*" else None
+            idx_if_match = None if cur_index_cond == "*" else cur_index_cond
+            try:
+                self.put_object_conditional(
+                    index_key,
+                    index_bytes,
+                    content_type="text/html; charset=utf-8",
+                    cache_control=index_cache,
+                    if_match=idx_if_match,
+                    if_none_match=idx_if_none,
+                )
+            except SystemExit as exc:
+                if exc.code != EXIT_CONFLICT:
+                    raise
+                if self.head_object_etag(bundle_key) != new_bundle_etag:
+                    _fail("concurrent publish superseded bundle during index conflict", EXIT_CONFLICT)
+                cur_index_cond = self.head_object_etag(index_key) or "*"
+                continue
+            if self.head_object_etag(bundle_key) != new_bundle_etag:
+                _fail("concurrent publish superseded bundle during index write", EXIT_CONFLICT)
+            return new_bundle_etag
+
+        _fail("concurrent index update conflict exhausted retries", EXIT_CONFLICT)
 
     def delete_object(self, key):
         status, resp_body, _ = self._request("DELETE", key)
@@ -390,7 +466,7 @@ def main():
 
 def _dispatch():
     if len(sys.argv) < 2:
-        _fail("usage: s3_helper.py exists|upload|get|get_bundle|put_bundle|delete|delete_key|list|versions|test_connection [ARGS...]", EXIT_USAGE)
+        _fail("usage: s3_helper.py exists|head_etag|upload|get|get_bundle|put_bundle|publish_pair|delete|delete_key|list|versions|test_connection [ARGS...]", EXIT_USAGE)
 
     op = sys.argv[1]
     cfg = read_cfg()
@@ -413,6 +489,17 @@ def _dispatch():
             sys.exit(0)
         else:
             sys.exit(1)
+
+    elif op == "head_etag":
+        if len(sys.argv) < 3:
+            _fail("usage: s3_helper.py head_etag <remote_key>", EXIT_USAGE)
+        rkey = sys.argv[2].lstrip("/")
+        if not rkey or rkey.endswith("/") or ".." in rkey.split("/"):
+            _fail(f"invalid remote key: {rkey!r}", EXIT_USAGE)
+        etag = client.head_object_etag(rkey)
+        if etag is None:
+            sys.exit(EXIT_ABSENT)
+        print(f"etag:{etag}")
 
     elif op == "upload":
         if len(sys.argv) < 4:
@@ -523,6 +610,43 @@ def _dispatch():
             cache_control="private, no-store",
             if_match=if_match,
             if_none_match=if_none_match,
+        )
+
+    elif op == "publish_pair":
+        if len(sys.argv) < 8:
+            _fail(
+                "usage: s3_helper.py publish_pair <bundle_file> <bundle_key> <bundle_cond> <index_file> <index_key> <index_cond> [visibility]",
+                EXIT_USAGE,
+            )
+        bundle_file, bkey, bcond = sys.argv[2], sys.argv[3].lstrip("/"), sys.argv[4].strip()
+        index_file, ikey, icond = sys.argv[5], sys.argv[6].lstrip("/"), sys.argv[7].strip()
+        visibility = sys.argv[8] if len(sys.argv) > 8 else "private"
+        for label, key in (("bundle", bkey), ("index", ikey)):
+            if not key or key.endswith("/") or ".." in key.split("/"):
+                _fail(f"invalid {label} remote key: {key!r}", EXIT_USAGE)
+        for label, cond in (("bundle", bcond), ("index", icond)):
+            if not cond or cond == "-":
+                _fail(f"publish_pair requires '*' or a non-empty ETag condition for {label}", EXIT_USAGE)
+        if os.path.islink(bundle_file) or not os.path.isfile(bundle_file):
+            _fail(f"bundle must be a regular non-symlink file: {bundle_file}")
+        if os.path.islink(index_file) or not os.path.isfile(index_file):
+            _fail(f"index must be a regular non-symlink file: {index_file}")
+        with open(bundle_file, "rb") as f:
+            bundle_data = f.read(MAX_BUNDLE_BYTES + 1)
+        if len(bundle_data) > MAX_BUNDLE_BYTES:
+            _fail(f"bundle size exceeds 10 MiB limit ({len(bundle_data)} bytes)")
+        with open(index_file, "rb") as f:
+            index_data = f.read(MAX_BYTES + 1)
+        if len(index_data) > MAX_BYTES:
+            _fail(f"artifact size exceeds 5 MiB limit ({len(index_data)} bytes)")
+        client.publish_bundle_and_index(
+            bkey,
+            bundle_data,
+            bcond,
+            ikey,
+            index_data,
+            icond,
+            visibility=visibility,
         )
 
     elif op == "delete_key":

@@ -584,6 +584,109 @@ class S3HelperTests(unittest.TestCase):
                             s3_helper.main()
                     self.assertEqual(ctx.exception.code, 2)
 
+    def test_publish_bundle_and_index_prevents_stale_index_regression(self) -> None:
+        class Store:
+            def __init__(self):
+                self.objs: dict[str, tuple[bytes, str]] = {
+                    "_history/c/private/s.bundle": (b"bundle-v1", '"b1"'),
+                    "c/private/s/index.html": (b"idx-v1", '"i1"'),
+                }
+                self.seq = 1
+
+            def next_etag(self, prefix: str) -> str:
+                self.seq += 1
+                return f'"{prefix}{self.seq}"'
+
+        def make_client(store: Store) -> s3_helper.S3Client:
+            client = s3_helper.S3Client(CONFIG)
+
+            def _req(method, path, query_params=None, headers=None, body=b"", max_bytes=None, timeout=30):
+                headers = headers or {}
+                if method == "HEAD":
+                    if path not in store.objs:
+                        return 404, b"", {}
+                    return 200, b"", {"ETag": store.objs[path][1]}
+                if method == "PUT":
+                    if_none = headers.get("If-None-Match")
+                    if_match = headers.get("If-Match")
+                    if if_none == "*" and path in store.objs:
+                        return 412, b"exists", {}
+                    if if_match and (path not in store.objs or store.objs[path][1] != if_match):
+                        return 412, b"etag mismatch", {}
+                    et = store.next_etag("e")
+                    store.objs[path] = (body, et)
+                    return 200, b"", {"ETag": et}
+                raise AssertionError(f"unexpected {method} {path}")
+
+            client._request = _req  # type: ignore[method-assign]
+            return client
+
+        # Case 1: A writes bundle-v2 and pauses before index; B writes bundle-v3 + idx-v3;
+        # A resumes and MUST abort (exit 5) without overwriting idx-v3 with idx-v2.
+        st1 = Store()
+        c_a = make_client(st1)
+        c_b = make_client(st1)
+
+        def hook_interleave_b(stage: str) -> None:
+            if stage == "after_bundle_put":
+                b_et = st1.objs["_history/c/private/s.bundle"][1]
+                i_et = st1.objs["c/private/s/index.html"][1]
+                c_b.publish_bundle_and_index(
+                    "_history/c/private/s.bundle", b"bundle-v3", b_et,
+                    "c/private/s/index.html", b"idx-v3", i_et,
+                )
+
+        with self.assertRaises(SystemExit) as ctx:
+            c_a.publish_bundle_and_index(
+                "_history/c/private/s.bundle", b"bundle-v2", '"b1"',
+                "c/private/s/index.html", b"idx-v2", '"i1"',
+                _hook=hook_interleave_b,
+            )
+        self.assertEqual(ctx.exception.code, 5)
+        self.assertEqual(st1.objs["_history/c/private/s.bundle"][0], b"bundle-v3")
+        self.assertEqual(st1.objs["c/private/s/index.html"][0], b"idx-v3")
+
+        # Case 2: B writes bundle-v3; stale A lands idx-v2 right before B's index PUT;
+        # B detects 412 with its bundle still current, refreshes index ETag, and wins idx-v3.
+        st2 = Store()
+        st2.objs["_history/c/private/s.bundle"] = (b"bundle-v3", '"b3"')
+        c_b2 = make_client(st2)
+        injected = {"done": False}
+
+        def hook_stale_index(stage: str) -> None:
+            if stage == "before_index_put" and not injected["done"]:
+                injected["done"] = True
+                st2.objs["c/private/s/index.html"] = (b"idx-v2-stale", '"i2-stale"')
+
+        c_b2.publish_bundle_and_index(
+            "_history/c/private/s.bundle", b"bundle-v3-next", '"b3"',
+            "c/private/s/index.html", b"idx-v3-next", '"i1"',
+            _hook=hook_stale_index,
+        )
+        self.assertEqual(st2.objs["_history/c/private/s.bundle"][0], b"bundle-v3-next")
+        self.assertEqual(st2.objs["c/private/s/index.html"][0], b"idx-v3-next")
+
+        # head_etag CLI returns 0 with etag:, 1 on 404, 4 when 200 omits ETag.
+        with tempfile.TemporaryDirectory() as temp:
+            config_file = Path(temp) / "config"
+            config_file.write_text("\n".join(f"{k}={v}" for k, v in CONFIG.items()) + "\n", encoding="utf-8")
+
+            class _Resp:
+                status = 200
+                headers = {"ETag": '"abc"'}
+                def read(self, *a): return b""
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            out = io.StringIO()
+            with unittest.mock.patch.object(s3_helper, "CONFIG", str(config_file)), \
+                 unittest.mock.patch.object(sys, "argv", ["s3_helper.py", "head_etag", "c/private/s/index.html"]), \
+                 unittest.mock.patch.dict(os.environ, {"ARTIFACT_SFTP_MCP_CALL": "1"}), \
+                 unittest.mock.patch.object(urllib.request, "urlopen", return_value=_Resp()), \
+                 contextlib.redirect_stdout(out):
+                s3_helper.main()
+            self.assertEqual(out.getvalue().strip(), 'etag:"abc"')
+
 
 if __name__ == "__main__":
     unittest.main()

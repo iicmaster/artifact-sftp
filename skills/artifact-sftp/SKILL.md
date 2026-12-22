@@ -23,10 +23,10 @@ are not a command surface.
    `verify_connection: true`. It first checks local prerequisites, then performs a bounded,
    no-write SFTP preflight using the owner-managed configuration.
 2. If it reports `ready: false`, call `artifact_sftp_setup` with the same
-   `verify_connection: true` to obtain the structured boundary. If `local_ready: false`
-   (missing config), scaffold the template configuration file (`0600`) as outlined in
-   `artifact-sftp-setup` and guide the user to fill in credentials directly, then stop.
-   The agent must never solicit or accept secrets in chat.
+   `verify_connection: true` to obtain the structured boundary, preserve only its safe
+   diagnostics, point the environment owner to [docs/setup.md](../../docs/setup.md), and stop.
+   Do NOT create or edit `$HOME/.config/artifact-sftp/config`, run a bundled setup script, or
+   solicit/accept secrets in chat.
 3. Produce one regular `.html` or `.htm` file inside the selected absolute `project_path`.
    Inline CSS, JavaScript, and application assets. The publisher adds the approved
    [Sarabun](https://fonts.google.com/specimen/Sarabun) stylesheet as the default Thai font;
@@ -78,7 +78,7 @@ are not a command surface.
 - AI agents MUST NOT execute follow-up verification actions:
   - Do NOT call `artifact_sftp_read` to "check" or "verify" what was just published. `artifact_sftp_read` is strictly for reading existing archives when explicitly requested.
   - Do NOT fetch, crawl, or browse the published URL with curl, fetch, or browser tools.
-- Simply provide the resulting URL and local read-back reference (`docs/artifacts/<tool>/<visibility>/<slug>/...`) to the user.
+- Simply provide the resulting URL and local read-back reference (`docs/artifacts/<namespace>/<visibility>/<slug>/...`, where legacy tool names remain valid namespaces) to the user.
 
 ## Updating an artifact published from another machine
 

@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -409,7 +410,16 @@ class _RemoteTransport:
             return False, res.stderr.strip() or f"download exit {res.returncode}"
         return True, ""
 
-    def upload_bundle(self, ns: str, vis: str, slug: str, bundle_path: Path, etag_cond: str) -> tuple[int, str]:
+    def upload_bundle(
+        self,
+        ns: str,
+        vis: str,
+        slug: str,
+        bundle_path: Path,
+        etag_cond: str,
+        *,
+        remote_exists: bool = False,
+    ) -> tuple[int, str]:
         hkey = self.history_key(ns, vis, slug)
         if self.driver == "s3":
             res = _run([_py_exec(), str(S3_HELPER), "put_bundle", str(bundle_path), hkey, etag_cond], timeout=120)
@@ -424,18 +434,40 @@ class _RemoteTransport:
                 return 4, res.stderr.strip() or f"sftp upload_file exit {res.returncode}"
             return 0, ""
         parent = os.path.dirname(hkey)
-        batch = (
+        tag = f"{os.getpid()}.{secrets.token_hex(4)}"
+        tmp_remote = f"{hkey}.tmp.{tag}"
+        bak_remote = f"{hkey}.bak.{tag}"
+        stage_batch = (
             f'-mkdir {self.remote_dir}/_history\n'
             f'-mkdir {self.remote_dir}/_history/{ns}\n'
             f'-mkdir {parent}\n'
-            f'put "{bundle_path}" "{hkey}.tmp"\n'
-            f'-rm "{hkey}"\n'
-            f'rename "{hkey}.tmp" "{hkey}"\n'
-            f'-chmod 600 "{hkey}"\n'
+            f'put "{bundle_path}" "{tmp_remote}"\n'
+            f'-chmod 600 "{tmp_remote}"\n'
         )
-        res = self._sftp_batch(batch, timeout=120)
+        res = self._sftp_batch(stage_batch, timeout=120)
         if res.returncode != 0:
-            return 4, res.stderr.strip() or f"sftp bundle upload exit {res.returncode}"
+            self._sftp_batch(f'-rm "{tmp_remote}"\n', timeout=30)
+            return 4, res.stderr.strip() or f"sftp bundle stage exit {res.returncode}"
+        if not remote_exists:
+            ren = self._sftp_batch(f'rename "{tmp_remote}" "{hkey}"\n', timeout=60)
+            if ren.returncode != 0:
+                self._sftp_batch(f'-rm "{tmp_remote}"\n', timeout=30)
+                return 4, ren.stderr.strip() or f"sftp bundle install exit {ren.returncode}"
+            return 0, ""
+        # Safe backup-and-swap: never remove prior hkey before tmp is installed.
+        bak_res = self._sftp_batch(f'rename "{hkey}" "{bak_remote}"\n', timeout=60)
+        if bak_res.returncode != 0:
+            self._sftp_batch(f'-rm "{tmp_remote}"\n', timeout=30)
+            return 4, bak_res.stderr.strip() or f"sftp bundle backup failed for {hkey}"
+        ren = self._sftp_batch(f'rename "{tmp_remote}" "{hkey}"\n', timeout=60)
+        if ren.returncode != 0:
+            self._sftp_batch(f'rename "{bak_remote}" "{hkey}"\n-rm "{tmp_remote}"\n', timeout=60)
+            return 4, ren.stderr.strip() or f"sftp bundle swap failed (original restored) for {hkey}"
+        chk = self._sftp_batch(f'ls -1 "{hkey}"\n', timeout=30)
+        if chk.returncode != 0:
+            self._sftp_batch(f'rename "{hkey}" "{tmp_remote}"\nrename "{bak_remote}" "{hkey}"\n-rm "{tmp_remote}"\n', timeout=60)
+            return 4, chk.stderr.strip() or f"sftp bundle verify failed (original restored) for {hkey}"
+        self._sftp_batch(f'-rm "{bak_remote}"\n', timeout=30)
         return 0, ""
 
     def delete_snapshot(self, ns: str, vis: str, slug: str, filename: str) -> tuple[bool, str]:
@@ -477,12 +509,22 @@ def _migrate_one(
     )
 
     if dry_run:
+        seen_dry: dict[int, str] = {}
+        for ver, _ts, path in local_snaps:
+            digest = _sha256_file(path)
+            if ver in seen_dry and seen_dry[ver] != digest:
+                return {
+                    "namespace": ns, "visibility": vis, "slug": slug, "status": "failed",
+                    "error_code": "version_conflict",
+                    "error": f"conflicting local snapshots for v{ver}: {path.name}",
+                }
+            seen_dry[ver] = digest
         remote_count: int | None = None
         if transport is not None:
             ok_ls, rem_snaps, _ = transport.list_remote_snapshots(ns, vis, slug)
             if ok_ls:
                 remote_count = len(rem_snaps)
-        versions = sorted({ver for ver, _, _ in local_snaps})
+        versions = sorted(seen_dry.keys())
         return {
             "namespace": ns,
             "visibility": vis,
@@ -499,7 +541,8 @@ def _migrate_one(
     with tempfile.TemporaryDirectory(prefix="mig-work-") as work_str:
         work = Path(work_str)
         etag_cond = "*"
-        seed_bundle: Path | None = None
+        remote_bundle_present = False
+        seed_bundles: list[Path] = []
         remote_snaps: list[str] = []
 
         if transport is not None:
@@ -508,23 +551,34 @@ def _migrate_one(
             if b_status == "error":
                 return {"namespace": ns, "visibility": vis, "slug": slug, "status": "failed", "error_code": "remote_operation_failed", "error": b_info}
             if b_status == "present":
-                seed_bundle = rem_bundle_tmp
+                remote_bundle_present = True
+                seed_bundles.append(rem_bundle_tmp)
                 etag_cond = b_info or "*"
-            elif local_bundle_exists:
-                seed_bundle = local_bundle
 
             ok_ls, remote_snaps, ls_err = transport.list_remote_snapshots(ns, vis, slug)
             if not ok_ls:
                 return {"namespace": ns, "visibility": vis, "slug": slug, "status": "failed", "error_code": "remote_operation_failed", "error": ls_err}
-        elif local_bundle_exists:
-            seed_bundle = local_bundle
+        if local_bundle_exists:
+            seed_bundles.append(local_bundle)
 
-        # Map version -> (ts, Path) starting from local snapshots.
-        entries_by_ver: dict[int, tuple[str, Path]] = {}
+        # Map version -> (ts, Path, sha256) starting from local snapshots; fail closed on divergent duplicates.
+        entries_by_ver: dict[int, tuple[str, Path, str]] = {}
         for ver, ts, path in local_snaps:
-            entries_by_ver[ver] = (ts, path)
+            digest = _sha256_file(path)
+            existing = entries_by_ver.get(ver)
+            if existing is not None:
+                if existing[2] != digest:
+                    return {
+                        "namespace": ns, "visibility": vis, "slug": slug, "status": "failed",
+                        "error_code": "version_conflict",
+                        "error": f"conflicting local snapshots for v{ver}: {existing[1].name} vs {path.name}",
+                    }
+                if ts < existing[0]:
+                    entries_by_ver[ver] = (ts, path, digest)
+            else:
+                entries_by_ver[ver] = (ts, path, digest)
 
-        # Fetch any remote-only snapshot version so zero remote history is lost.
+        # Always fetch every remote snapshot so same-version conflicts cannot be silently dropped before deletion.
         if transport is not None:
             for rname in remote_snaps:
                 match = SNAPSHOT_RE.fullmatch(rname)
@@ -532,30 +586,42 @@ def _migrate_one(
                     continue
                 rver = int(match.group(2))
                 rts = match.group(3)
-                if rver not in entries_by_ver:
-                    dl_path = work / rname
-                    ok_dl, dl_err = transport.download_snapshot(ns, vis, slug, rname, dl_path)
-                    if not ok_dl:
-                        return {"namespace": ns, "visibility": vis, "slug": slug, "status": "failed", "error_code": "remote_operation_failed", "error": f"could not download remote snapshot {rname}: {dl_err}"}
-                    entries_by_ver[rver] = (rts, dl_path)
+                dl_path = work / rname
+                ok_dl, dl_err = transport.download_snapshot(ns, vis, slug, rname, dl_path)
+                if not ok_dl:
+                    return {"namespace": ns, "visibility": vis, "slug": slug, "status": "failed", "error_code": "remote_operation_failed", "error": f"could not download remote snapshot {rname}: {dl_err}"}
+                rdigest = _sha256_file(dl_path)
+                existing = entries_by_ver.get(rver)
+                if existing is not None:
+                    if existing[2] != rdigest:
+                        return {
+                            "namespace": ns, "visibility": vis, "slug": slug, "status": "failed",
+                            "error_code": "version_conflict",
+                            "error": f"conflicting snapshot bytes for v{rver}: {existing[1].name} vs remote {rname}",
+                        }
+                    if rts < existing[0]:
+                        entries_by_ver[rver] = (rts, dl_path, rdigest)
+                else:
+                    entries_by_ver[rver] = (rts, dl_path, rdigest)
 
-        # Check local index.html: if bytes differ from highest snapshot and existing bundle HEAD, append as v(max+1).
+        # Check local index.html: if bytes differ from highest snapshot and all existing bundle HEADs, append as v(max+1).
         if index_file.is_file() and not index_file.is_symlink():
             idx_hash = _sha256_file(index_file)
             max_ver = max(entries_by_ver.keys())
-            snap_top_hash = _sha256_file(entries_by_ver[max_ver][1])
-            head_hash = ""
-            if seed_bundle is not None:
-                info = _inspect_bundle_head(seed_bundle)
+            snap_top_hash = entries_by_ver[max_ver][2]
+            head_hashes: set[str] = set()
+            for sb in seed_bundles:
+                info = _inspect_bundle_head(sb)
                 if info is not None:
                     max_ver = max(max_ver, info[0])
-                    head_hash = info[1]
-            if idx_hash != snap_top_hash and (not head_hash or idx_hash != head_hash):
-                entries_by_ver[max_ver + 1] = (_utc_ts_from_mtime(index_file), index_file)
+                    if info[1]:
+                        head_hashes.add(info[1])
+            if idx_hash != snap_top_hash and idx_hash not in head_hashes:
+                entries_by_ver[max_ver + 1] = (_utc_ts_from_mtime(index_file), index_file, idx_hash)
 
         manifest = [
             {"version": ver, "timestamp": ts, "path": str(path)}
-            for ver, (ts, path) in sorted(entries_by_ver.items())
+            for ver, (ts, path, _digest) in sorted(entries_by_ver.items())
         ]
         manifest_path = work / "manifest.json"
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -564,14 +630,15 @@ def _migrate_one(
         try:
             staged_bundle = stage_dir / "history.bundle"
             cmd = [_py_exec(), str(HISTORY_HELPER), "import-series", str(manifest_path), str(staged_bundle)]
-            if seed_bundle is not None:
-                cmd.append(str(seed_bundle))
+            cmd.extend(str(sb) for sb in seed_bundles)
             imp = _run(cmd, timeout=120)
             if imp.returncode != 0:
+                err_txt = imp.stderr.strip() or f"import-series exit {imp.returncode}"
+                err_code = "version_conflict" if "conflicting " in err_txt.lower() else "bundle_build_failed"
                 return {
                     "namespace": ns, "visibility": vis, "slug": slug, "status": "failed",
-                    "error_code": "bundle_build_failed",
-                    "error": imp.stderr.strip() or f"import-series exit {imp.returncode}",
+                    "error_code": err_code,
+                    "error": err_txt,
                 }
             summary = json.loads(imp.stdout)
             bundle_size = int(summary["size"])
@@ -584,7 +651,9 @@ def _migrate_one(
 
             # Step 1: Upload remote bundle FIRST (conflict aborts before touching local or remote snapshots).
             if transport is not None:
-                up_rc, up_err = transport.upload_bundle(ns, vis, slug, staged_bundle, etag_cond)
+                up_rc, up_err = transport.upload_bundle(
+                    ns, vis, slug, staged_bundle, etag_cond, remote_exists=remote_bundle_present
+                )
                 if up_rc != 0:
                     return {
                         "namespace": ns, "visibility": vis, "slug": slug, "status": "failed",

@@ -216,7 +216,10 @@ case "$1" in
         exit 0
         ;;
       get)
-        cp "{rem_v1}" "$4"
+        case "$3" in
+          *--2--*) cp "{slug_dir / 's3doc--2--20260802T000000Z.html'}" "$4" ;;
+          *) cp "{rem_v1}" "$4" ;;
+        esac
         exit 0
         ;;
       put_bundle)
@@ -293,6 +296,133 @@ esac
             res = _run_migrate("--project-path", str(project))
             self.assertEqual(res.returncode, 2)
             self.assertEqual(json.loads(res.stdout)["error"]["code"], "public_confirmation_required")
+
+    def test_conflicting_same_version_snapshots_and_bundle_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Conflicting local snapshots sharing v1 abort without deleting anything
+            proj_local = root / "proj-local"
+            slug_local = proj_local / "docs/artifacts/codex/private/dup"
+            slug_local.mkdir(parents=True)
+            (slug_local / "dup--1--20260801T000000Z.html").write_text("<html>a</html>", encoding="utf-8")
+            (slug_local / "dup--1--20260801T010000Z.html").write_text("<html>b</html>", encoding="utf-8")
+            (slug_local / "index.html").write_text("<html>b</html>", encoding="utf-8")
+            res_dup = _run_migrate("--project-path", str(proj_local), "--local-only")
+            self.assertEqual(res_dup.returncode, 5)
+            self.assertEqual(json.loads(res_dup.stdout)["items"][0]["error_code"], "version_conflict")
+            self.assertEqual(len(list(slug_local.glob("dup--*.html"))), 2)
+
+            # 2. Disjoint local bundle (v1) + remote bundle (v2) merge both versions cleanly
+            proj_merge = root / "proj-merge"
+            slug_merge = _make_legacy_slug(
+                proj_merge, "codex", "private", "merge-doc",
+                {3: ("20260803T000000Z", "<html>v3</html>")},
+                index_html="<html>v3</html>",
+            )
+            v1_file = root / "v1.html"
+            v1_file.write_text("<html>v1-local-only</html>", encoding="utf-8")
+            v2_file = root / "v2.html"
+            v2_file.write_text("<html>v2-remote-only</html>", encoding="utf-8")
+            hb = ROOT / "skills/artifact-sftp/scripts/history_bundle.py"
+            env_hb = dict(os.environ, ARTIFACT_SFTP_MCP_CALL="1")
+            subprocess.run([sys.executable, str(hb), "commit", str(v1_file), str(slug_merge / "history.bundle"), "1", "20260801T000000Z"], env=env_hb, check=True, stdout=subprocess.DEVNULL)
+            rem_bundle = root / "remote.bundle"
+            subprocess.run([sys.executable, str(hb), "commit", str(v2_file), str(rem_bundle), "2", "20260802T000000Z"], env=env_hb, check=True, stdout=subprocess.DEVNULL)
+
+            rem_v3_conflict = root / "rem-v3.html"
+            rem_v3_conflict.write_text("<html>v3-remote-DIVERGENT</html>", encoding="utf-8")
+            home = root / "home"
+            cfg = home / ".config/artifact-sftp/config"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(
+                "STORAGE_DRIVER=s3\nS3_ENDPOINT=https://s3.invalid\nS3_BUCKET=b\n"
+                "S3_ACCESS_KEY_ID=k\nS3_SECRET_ACCESS_KEY=v\nDEFAULT_TOOL=codex\n",
+                encoding="utf-8",
+            )
+            cfg.chmod(0o600)
+            mock_bin = root / "bin"
+            mock_bin.mkdir()
+            rem_mode = root / "mode.txt"
+            wrapper = mock_bin / "pywrap"
+            wrapper.write_text(
+                f"""#!/usr/bin/env bash
+case "$1" in
+  */s3_helper.py)
+    op="$2"
+    case "$op" in
+      get_bundle)
+        cp "{rem_bundle}" "$4"
+        echo 'etag:"rb1"'
+        exit 0
+        ;;
+      versions)
+        if [ "$(cat "{rem_mode}")" = "conflict" ]; then
+          printf 'merge-doc--3--20260803T010000Z.html\\nindex.html\\n'
+        else
+          printf 'index.html\\n'
+        fi
+        exit 0
+        ;;
+      get)
+        cp "{rem_v3_conflict}" "$4"
+        exit 0
+        ;;
+      put_bundle|delete_key) exit 0 ;;
+    esac
+    exit 0
+    ;;
+  *) exec "{sys.executable}" "$@" ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+            path_env = f"{mock_bin}:{os.environ['PATH']}"
+
+            # 2a. Remote v3 diverging from local v3 aborts before any delete/upload
+            rem_mode.write_text("conflict", encoding="utf-8")
+            res_rc = _run_migrate(
+                "--project-path", str(proj_merge),
+                home=home, path_override=path_env,
+                extra_env={"ARTIFACT_SFTP_PYTHON": str(wrapper)},
+            )
+            self.assertEqual(res_rc.returncode, 5)
+            self.assertEqual(json.loads(res_rc.stdout)["items"][0]["error_code"], "version_conflict")
+            self.assertTrue((slug_merge / "merge-doc--3--20260803T000000Z.html").is_file())
+
+            # 2b. Disjoint local bundle (v1) + remote bundle (v2) + local snap (v3) all survive
+            rem_mode.write_text("merge", encoding="utf-8")
+            res_ok = _run_migrate(
+                "--project-path", str(proj_merge),
+                home=home, path_override=path_env,
+                extra_env={"ARTIFACT_SFTP_PYTHON": str(wrapper)},
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+            self.assertEqual(json.loads(res_ok.stdout)["items"][0]["versions_imported"], [1, 2, 3])
+            self.assertEqual(_extract(slug_merge / "history.bundle", "1", root / "m1.html"), b"<html>v1-local-only</html>")
+            self.assertEqual(_extract(slug_merge / "history.bundle", "2", root / "m2.html"), b"<html>v2-remote-only</html>")
+            self.assertEqual(_extract(slug_merge / "history.bundle", "3", root / "m3.html"), b"<html>v3</html>")
+
+            # 2c. Divergent local vs remote bundle fails closed without overwriting either
+            proj_div = root / "proj-div"
+            slug_div = _make_legacy_slug(
+                proj_div, "codex", "private", "div-doc",
+                {3: ("20260803T000000Z", "<html>v3</html>")},
+                index_html="<html>v3</html>",
+            )
+            v2_alt = root / "v2-alt.html"
+            v2_alt.write_text("<html>v2-local-CONFLICT</html>", encoding="utf-8")
+            subprocess.run([sys.executable, str(hb), "commit", str(v2_alt), str(slug_div / "history.bundle"), "2", "20260802T000000Z"], env=env_hb, check=True, stdout=subprocess.DEVNULL)
+            before_local_bundle = (slug_div / "history.bundle").read_bytes()
+            res_bdiv = _run_migrate(
+                "--project-path", str(proj_div),
+                home=home, path_override=path_env,
+                extra_env={"ARTIFACT_SFTP_PYTHON": str(wrapper)},
+            )
+            self.assertEqual(res_bdiv.returncode, 5)
+            self.assertEqual(json.loads(res_bdiv.stdout)["items"][0]["error_code"], "version_conflict")
+            self.assertEqual((slug_div / "history.bundle").read_bytes(), before_local_bundle)
+            self.assertTrue((slug_div / "div-doc--3--20260803T000000Z.html").is_file())
 
 
 if __name__ == "__main__":

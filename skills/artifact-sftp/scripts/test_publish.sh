@@ -848,6 +848,19 @@ grep -q 'pre-flight could not prove' "$WORK/errout" \
   || { echo "FAIL: pre-flight inconclusive message missing"; sed 's/^/  | /' "$WORK/errout"; fails=$((fails+1)); }
 unset MOCK_ANON_CODE
 
+# Pre-flight: on PROFILE_VERSION=2 private publish, /_history/* returning 404 (exit 8)
+# or 200 (exit 7) must abort BEFORE uploading anything.
+rm -f "$MOCK_LOG"
+MOCK_HISTORY_HTTP_CODE=404 expect 8 "v1 private pre-flight refuses unprotected /_history (404)" -- bash "$PUB" --slug ns-hist-404 --project apollo "$good"
+! grep -q '^put ' "$MOCK_LOG" \
+  && echo "PASS v1 private /_history 404 blocks before upload" \
+  || { echo "FAIL: v1 private /_history 404 uploaded anyway"; cat "$MOCK_LOG"; fails=$((fails+1)); }
+rm -f "$MOCK_LOG"
+MOCK_HISTORY_EXPOSED=1 expect 7 "v1 private pre-flight refuses exposed /_history (200)" -- bash "$PUB" --slug ns-hist-200 --project apollo "$good"
+! grep -q '^put ' "$MOCK_LOG" \
+  && echo "PASS v1 private /_history 200 blocks before upload" \
+  || { echo "FAIL: v1 private /_history 200 uploaded anyway"; cat "$MOCK_LOG"; fails=$((fails+1)); }
+
 # Gated namespace (default mock: anonymous private -> 403) + public verify serving the
 # stamped upload back (unset MOCK_CURL_BODY so the mock serves MOCK_LAST_PUT, like the
 # legacy public-verify test).
@@ -941,6 +954,13 @@ case "\$1" in
     echo "s3 \$*" >> "\${S3_MOCK_LOG:?}"
     case "\$op" in
       exists) exit "\${S3_EXISTS_RC:-1}" ;;
+      head_etag)
+        if [ -n "\${S3_REMOTE_INDEX_ETAG:-}" ]; then
+          printf 'etag:%s\n' "\$S3_REMOTE_INDEX_ETAG"
+          exit 0
+        fi
+        exit 1
+        ;;
       get_bundle)
         dst=\$4
         if [ -n "\${S3_GET_BUNDLE_RC:-}" ] && [ "\$S3_GET_BUNDLE_RC" -ne 0 ]; then
@@ -956,6 +976,11 @@ case "\$1" in
       versions)
         if [ -n "\${S3_VERSIONS_OUT:-}" ]; then printf '%s\n' "\$S3_VERSIONS_OUT"; fi
         exit 0
+        ;;
+      publish_pair)
+        bkey=\$4; bcond=\$5; ikey=\$7; icond=\$8
+        echo "publish_pair bcond=\$bcond bkey=\$bkey icond=\$icond ikey=\$ikey" >> "\${S3_MOCK_LOG:?}"
+        exit "\${S3_PUT_BUNDLE_RC:-0}"
         ;;
       put_bundle)
         cond=\$5
@@ -991,46 +1016,45 @@ EOF
 chmod 600 "$cfg"
 export S3_MOCK_LOG="$WORK/s3.log"
 
-# S3 first publish: If-None-Match (*), bundle first (strict line order), index-only ("-")
+# S3 first publish: publish_pair with If-None-Match (*) on both bundle and index
 : > "$S3_MOCK_LOG"
 s3_rc=0
 env PATH="$S3_MOCK_BIN:$PATH" bash "$PUB" --slug s3-first "$good" >"$WORK/out" 2>"$WORK/s3-first.err" || s3_rc=$?
-s3_pb_line=$(grep -n '^put_bundle cond=\* key=_history/codex/private/s3-first.bundle$' "$S3_MOCK_LOG" | head -n1 | cut -d: -f1 || true)
-s3_up_line=$(grep -n '^upload key=codex/private/s3-first vname=-$' "$S3_MOCK_LOG" | head -n1 | cut -d: -f1 || true)
-if [ "$s3_rc" -eq 0 ] && [ -n "$s3_pb_line" ] && [ -n "$s3_up_line" ] && [ "$s3_pb_line" -lt "$s3_up_line" ]; then
-  echo "PASS S3 first publish uploads bundle with * strictly before index-only"
+if [ "$s3_rc" -eq 0 ] \
+   && grep -q '^publish_pair bcond=\* bkey=_history/codex/private/s3-first.bundle icond=\* ikey=codex/private/s3-first/index.html$' "$S3_MOCK_LOG"; then
+  echo "PASS S3 first publish uses publish_pair with * conditions on bundle and index"
 else
-  echo "FAIL: S3 first publish (rc=$s3_rc pb=$s3_pb_line up=$s3_up_line)"; cat "$S3_MOCK_LOG"; sed 's/^/  | /' "$WORK/s3-first.err"; fails=$((fails+1))
+  echo "FAIL: S3 first publish (rc=$s3_rc)"; cat "$S3_MOCK_LOG"; sed 's/^/  | /' "$WORK/s3-first.err"; fails=$((fails+1))
 fi
 
-# S3 subsequent publish: If-Match ("etag-v2")
+# S3 subsequent publish: If-Match ("etag-v2") on bundle and ("idx-v1") on index
 S3_V1_BUNDLE="$WORK/project/docs/artifacts/codex/private/s3-first/history.bundle"
 : > "$S3_MOCK_LOG"
 s3_sub_rc=0
-env PATH="$S3_MOCK_BIN:$PATH" S3_REMOTE_BUNDLE="$S3_V1_BUNDLE" S3_REMOTE_ETAG='"etag-v2"' \
+env PATH="$S3_MOCK_BIN:$PATH" S3_REMOTE_BUNDLE="$S3_V1_BUNDLE" S3_REMOTE_ETAG='"etag-v2"' S3_REMOTE_INDEX_ETAG='"idx-v1"' \
   bash "$PUB" --slug s3-first "$good" >"$WORK/out" 2>"$WORK/s3-sub.err" || s3_sub_rc=$?
 if [ "$s3_sub_rc" -eq 0 ] \
-   && grep -q 'put_bundle cond="etag-v2" key=_history/codex/private/s3-first.bundle' "$S3_MOCK_LOG" \
+   && grep -q 'publish_pair bcond="etag-v2" bkey=_history/codex/private/s3-first.bundle icond="idx-v1" ikey=codex/private/s3-first/index.html' "$S3_MOCK_LOG" \
    && grep -q 'published v2 (bundle: history.bundle)' "$WORK/s3-sub.err"; then
-  echo "PASS S3 subsequent publish uses If-Match ETag and increments version"
+  echo "PASS S3 subsequent publish uses If-Match ETags on both bundle and index and increments version"
 else
   echo "FAIL: S3 subsequent publish (rc=$s3_sub_rc)"; cat "$S3_MOCK_LOG"; sed 's/^/  | /' "$WORK/s3-sub.err"; fails=$((fails+1))
 fi
 
-# S3 concurrent conflict (put_bundle exits 5) aborts before uploading index.html AND preserves local archive
+# S3 concurrent conflict (publish_pair exits 5) aborts before installing local archive
 S3_LOCAL_IDX="$WORK/project/docs/artifacts/codex/private/s3-first/index.html"
 cp "$S3_LOCAL_IDX" "$WORK/s3-idx-before"
 cp "$S3_V1_BUNDLE" "$WORK/s3-bundle-before"
 printf '<title>conflict</title><p>unpublished</p>\n' > "$WORK/conflict.html"
 : > "$S3_MOCK_LOG"
 s3_conf_rc=0
-env PATH="$S3_MOCK_BIN:$PATH" S3_REMOTE_BUNDLE="$S3_V1_BUNDLE" S3_REMOTE_ETAG='"etag-v2"' S3_PUT_BUNDLE_RC=5 \
+env PATH="$S3_MOCK_BIN:$PATH" S3_REMOTE_BUNDLE="$S3_V1_BUNDLE" S3_REMOTE_ETAG='"etag-v2"' S3_REMOTE_INDEX_ETAG='"idx-v1"' S3_PUT_BUNDLE_RC=5 \
   bash "$PUB" --slug s3-first "$WORK/conflict.html" >"$WORK/out" 2>"$WORK/s3-conf.err" || s3_conf_rc=$?
 if [ "$s3_conf_rc" -eq 5 ] && ! grep -q '^upload ' "$S3_MOCK_LOG" \
    && grep -q 'concurrent publish conflict' "$WORK/s3-conf.err" \
    && cmp -s "$WORK/s3-idx-before" "$S3_LOCAL_IDX" \
    && cmp -s "$WORK/s3-bundle-before" "$S3_V1_BUNDLE"; then
-  echo "PASS S3 concurrent conflict exits 5 before uploading index.html and preserves local archive"
+  echo "PASS S3 concurrent conflict exits 5 before installing local archive"
 else
   echo "FAIL: S3 conflict (rc=$s3_conf_rc)"; cat "$S3_MOCK_LOG"; sed 's/^/  | /' "$WORK/s3-conf.err"; fails=$((fails+1))
 fi
@@ -1087,6 +1111,13 @@ case "\$1" in
     echo "s3 \$*" >> "\${S3_MOCK_LOG:?}"
     case "\$op" in
       exists) exit "\${S3_EXISTS_RC:-1}" ;;
+      head_etag)
+        if [ -n "\${S3_REMOTE_INDEX_ETAG:-}" ]; then
+          printf 'etag:%s\n' "\$S3_REMOTE_INDEX_ETAG"
+          exit 0
+        fi
+        exit 1
+        ;;
       get_bundle)
         dst=\$4
         if [ -n "\${S3_GET_BUNDLE_RC:-}" ] && [ "\$S3_GET_BUNDLE_RC" -ne 0 ]; then
@@ -1102,6 +1133,11 @@ case "\$1" in
       versions)
         if [ -n "\${S3_VERSIONS_OUT:-}" ]; then printf '%s\n' "\$S3_VERSIONS_OUT"; fi
         exit 0
+        ;;
+      publish_pair)
+        bkey=\$4; bcond=\$5; ikey=\$7; icond=\$8
+        echo "publish_pair bcond=\$bcond bkey=\$bkey icond=\$icond ikey=\$ikey" >> "\${S3_MOCK_LOG:?}"
+        exit "\${S3_PUT_BUNDLE_RC:-0}"
         ;;
       put_bundle)
         cond=\$5
@@ -1128,7 +1164,7 @@ chmod +x "$S3_MOCK_BIN/python3"
 s3_err_rc=0
 env PATH="$S3_MOCK_BIN:$PATH" S3_GET_BUNDLE_RC=4 \
   bash "$PUB" --slug s3-err "$good" >"$WORK/out" 2>"$WORK/s3-err.err" || s3_err_rc=$?
-if [ "$s3_err_rc" -eq 5 ] && ! grep -q '^put_bundle ' "$S3_MOCK_LOG" && ! grep -q '^upload ' "$S3_MOCK_LOG"; then
+if [ "$s3_err_rc" -eq 5 ] && ! grep -q '^publish_pair ' "$S3_MOCK_LOG" && ! grep -q '^put_bundle ' "$S3_MOCK_LOG" && ! grep -q '^upload ' "$S3_MOCK_LOG"; then
   echo "PASS S3 non-404 get_bundle error fails closed (exit 5)"
 else
   echo "FAIL: S3 get_bundle error (rc=$s3_err_rc)"; cat "$S3_MOCK_LOG"; sed 's/^/  | /' "$WORK/s3-err.err"; fails=$((fails+1))
@@ -1150,11 +1186,14 @@ mv "$cfg.before-s3" "$cfg"
 chmod 600 "$cfg"
 
 # ---------- Additional SFTP hardening regressions ----------
-# 1. Exposed /_history/ bundle on private publish -> exit 7, no URL
+# 1. Exposed /_history/ bundle on private publish -> exit 7 pre-flight, zero uploads, no URL
+rm -f "$MOCK_LOG"
 hist_exp_rc=0
 hist_exp_out=$(MOCK_HISTORY_EXPOSED=1 bash "$PUB" --slug hist-exp "$good" 2>"$WORK/hist-exp.err") || hist_exp_rc=$?
-if [ "$hist_exp_rc" -eq 7 ] && [ -z "$hist_exp_out" ] && grep -q 'EXPOSED: history bundle' "$WORK/hist-exp.err"; then
-  echo "PASS exposed private history bundle returns exit 7 with URL withheld"
+if [ "$hist_exp_rc" -eq 7 ] && [ -z "$hist_exp_out" ] \
+   && grep -q 'CRITICAL_SECURITY_FAILURE.*private history bundle' "$WORK/hist-exp.err" \
+   && ! grep -q '^put ' "$MOCK_LOG"; then
+  echo "PASS exposed private history bundle returns exit 7 pre-flight with zero uploads and URL withheld"
 else
   echo "FAIL: exposed history bundle (rc=$hist_exp_rc out='$hist_exp_out')"; sed 's/^/  | /' "$WORK/hist-exp.err"; fails=$((fails+1))
 fi
@@ -1191,6 +1230,28 @@ if [ "$combo_rc" -eq 0 ] && grep -q 'published v6 (bundle: history.bundle)' "$WO
   echo "PASS combined bundle (v2) + legacy (v5) picks max+1 = v6"
 else
   echo "FAIL: combined version precedence (rc=$combo_rc)"; sed 's/^/  | /' "$WORK/combo.err"; fails=$((fails+1))
+fi
+
+# 4b. Republish after unpublish preserves retained local history bundle (v1 -> v2 -> delete -> v3 with 3 commits)
+repub_slug="repub-keep"
+repub_bundle="$WORK/project/docs/artifacts/codex/private/$repub_slug/history.bundle"
+bash "$PUB" --slug "$repub_slug" "$good" >/dev/null 2>"$WORK/repub1.err" || { echo "FAIL: repub v1"; fails=$((fails+1)); }
+MOCK_REMOTE_BUNDLE="$repub_bundle" bash "$PUB" --slug "$repub_slug" "$good" >/dev/null 2>"$WORK/repub2.err" || { echo "FAIL: repub v2"; fails=$((fails+1)); }
+MOCK_REMOTE_EXISTS_EXIT=0 bash "$PUB" --delete "$repub_slug" >/dev/null 2>"$WORK/repubdel.err" || { echo "FAIL: repub del"; fails=$((fails+1)); }
+repub3_rc=0
+bash "$PUB" --slug "$repub_slug" "$good" >/dev/null 2>"$WORK/repub3.err" || repub3_rc=$?
+repub3_info=$(ARTIFACT_SFTP_MCP_CALL=1 "$REAL_PY" "$(dirname "$PUB")/history_bundle.py" inspect "$repub_bundle" 2>/dev/null || true)
+if [ "$repub3_rc" -eq 0 ] && printf '%s\n' "$repub3_info" | grep -q '^version: 3$' && printf '%s\n' "$repub3_info" | grep -q '^commits: 3$'; then
+  echo "PASS republish after unpublish preserves retained local history bundle (v3, 3 commits)"
+else
+  echo "FAIL: republish after unpublish (rc=$repub3_rc info='$repub3_info')"; sed 's/^/  | /' "$WORK/repub3.err"; fails=$((fails+1))
+fi
+
+# 4c. OpenSSH history bundle upload never emits pre-install rm of target bundle
+if ! grep -E '^-rm ".*/_history/.*\.bundle"$' "$MOCK_LOG"; then
+  echo "PASS OpenSSH history upload never removes prior bundle before rename"
+else
+  echo "FAIL: OpenSSH history upload removed prior bundle before rename"; grep -E '^-rm ".*/_history/.*\.bundle"$' "$MOCK_LOG"; fails=$((fails+1))
 fi
 
 # 5. USE_PY=1 (SFTP_PASS) caller paths: get -> upload_file -> upload "-" -> delete_file

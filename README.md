@@ -3,16 +3,17 @@
 # Artifact SFTP
 
 Artifact SFTP carries a document from draft to a stable URL on your own SFTP-backed web
-host — and ships the editorial skills that make the document worth publishing. It is a
-plugin for Codex, Claude, and OpenClaw.
+host or Cloudflare R2 / S3-compatible object storage — and ships the editorial skills that
+make the document worth publishing. It is a plugin for Codex, Claude, and OpenClaw.
 
 It returns a stable URL, serves latest-only `index.html`, keeps version history in a
 delta-compressed Git bundle (`history.bundle`), defaults to private visibility, and
 applies [Sarabun](https://fonts.google.com/specimen/Sarabun) as the default Thai font.
 
 The repository contains no hosting credentials and does not grant access to the
-maintainer's deployment. You need an SFTP account and a web server that serves its
-upload directory.
+maintainer's deployment. You need either an SFTP account with a web server serving its
+upload directory ([docs/setup.md](docs/setup.md)) or an S3/R2 bucket behind a custom domain
+([docs/plans/r2-provisioning-runbook.md](docs/plans/r2-provisioning-runbook.md)).
 
 ## The loop
 
@@ -185,7 +186,7 @@ The MCP-only policy and internal direct-invocation guards prevent ordinary routi
 They are not a privilege boundary against a process that already has unrestricted shell and
 filesystem access; enforce that stronger boundary in the AI host's tool or sandbox policy.
 
-The agent tool surface is deliberately small:
+The agent tool surface is deliberately small (**breaking change in v1.1.0:** tool names changed from dotted `artifact_sftp.*` to underscore `artifact_sftp_*`; update any direct caller configurations accordingly):
 
 - `artifact_sftp_status` checks readiness without writing configuration.
 - `artifact_sftp_setup` reports the pre-provisioning boundary. It never exposes a terminal
@@ -218,7 +219,8 @@ A ready result has `agent_action: "continue"`; a not-ready result has `agent_act
 ready, call
 `artifact_sftp_publish` only after the required confirmation. The default is private; public
 visibility needs a separate confirmation. The MCP server refuses to publish unless it first
-writes the stamped bytes to `docs/artifacts/<tool>/<visibility>/<slug>/`.
+writes the stamped bytes to `docs/artifacts/<namespace>/<visibility>/<slug>/` (legacy tool names
+remain valid namespaces).
 
 When setup is not ready, call `artifact_sftp_setup` only to receive its structured boundary,
 then stop. Do not ask an agent to inspect or paste the config, run a bundled setup script,
@@ -266,8 +268,9 @@ docs/artifacts/<namespace>/<visibility>/<slug>/history.bundle
 
 Legacy `<slug>--<version>--<timestamp>.html` snapshots also remain readable when present.
 
-The URL path encodes the archive path: `https://.../<tool>/<visibility>/<slug>/` maps to
-`docs/artifacts/<tool>/<visibility>/<slug>/`. Pass the URL or exact `read-back:` value to the
+The URL path encodes the archive path: `https://.../<namespace>/<visibility>/<slug>/` maps to
+`docs/artifacts/<namespace>/<visibility>/<slug>/` (legacy tool names such as `codex`, `openclaw`,
+and `claude` remain valid namespaces). Pass the URL or exact `read-back:` value to the
 MCP tool. Never WebFetch the artifact URL or use SFTP as a read fallback.
 
 ## Security model

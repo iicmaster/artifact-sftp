@@ -20,6 +20,7 @@ negotiation only; the TCP connect itself is bounded by the caller's timeout.
 import contextlib
 import errno
 import os
+import secrets
 import sys
 
 CONFIG = os.path.expanduser("~/.config/artifact-sftp/config")
@@ -200,29 +201,64 @@ def main():
             parent = os.path.dirname(rfile.rstrip("/"))
             if parent:
                 mkdirs(sftp, parent)
-            tmp = rfile + ".tmp"
+            tag = f"{os.getpid()}.{secrets.token_hex(4)}"
+            tmp = f"{rfile}.tmp.{tag}"
+            bak = f"{rfile}.bak.{tag}"
             import io as _io
+            tmp_active = False
             try:
                 sftp.putfo(_io.BytesIO(data), tmp)
+                tmp_active = True
                 with contextlib.suppress(Exception):
                     sftp.chmod(tmp, 0o600)
+                installed = False
                 if hasattr(sftp, "posix_rename"):
                     try:
                         sftp.posix_rename(tmp, rfile)
+                        tmp_active = False
+                        installed = True
                     except (IOError, OSError):
-                        with contextlib.suppress(Exception):
-                            sftp.remove(rfile)
-                        sftp.rename(tmp, rfile)
-                else:
+                        installed = False
+                if not installed:
+                    exists = False
                     try:
-                        sftp.remove(rfile)
+                        sftp.stat(rfile)
+                        exists = True
                     except Exception as e:
                         if not _remote_enoent(e):
                             raise
-                    sftp.rename(tmp, rfile)
+                    if not exists:
+                        sftp.rename(tmp, rfile)
+                        tmp_active = False
+                    else:
+                        # Safe backup-and-swap: never remove prior rfile before tmp is installed.
+                        sftp.rename(rfile, bak)
+                        try:
+                            sftp.rename(tmp, rfile)
+                            tmp_active = False
+                        except Exception:
+                            with contextlib.suppress(Exception):
+                                sftp.rename(bak, rfile)
+                            raise
+                        st_after = sftp.stat(rfile)
+                        after_size = getattr(st_after, "st_size", None)
+                        if isinstance(after_size, int) and after_size != len(data):
+                            with contextlib.suppress(Exception):
+                                sftp.rename(rfile, tmp)
+                                tmp_active = True
+                            with contextlib.suppress(Exception):
+                                sftp.rename(bak, rfile)
+                            _fail(f"installed remote file {rfile!r} size mismatch ({after_size} != {len(data)})")
+                        with contextlib.suppress(Exception):
+                            sftp.remove(bak)
+                st_check = sftp.stat(rfile)
+                check_size = getattr(st_check, "st_size", None)
+                if isinstance(check_size, int) and check_size != len(data):
+                    _fail(f"installed remote file {rfile!r} size mismatch ({check_size} != {len(data)})")
             except Exception:
-                with contextlib.suppress(Exception):
-                    sftp.remove(tmp)
+                if tmp_active:
+                    with contextlib.suppress(Exception):
+                        sftp.remove(tmp)
                 raise
         elif op == "delete_file":
             rfile = sys.argv[2]

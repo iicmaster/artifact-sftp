@@ -286,6 +286,37 @@ else
   echo "FAIL: tier 2 cached oversized bundle"; fails=$((fails+1))
 fi
 
+# Stalling remote bundle download is bounded so HTML read still succeeds well under 20s.
+cat > "$S3_READ_BIN/python3" <<S3SLOW
+#!/usr/bin/env bash
+case "\$1" in
+  */s3_helper.py)
+    op=\$2
+    if [ "\$op" = "get" ]; then
+      cp "\$TIER2_FIXTURE" "\$4"
+      exit 0
+    elif [ "\$op" = "get_bundle" ]; then
+      sleep 10
+      exit 0
+    fi
+    exit 4
+    ;;
+  *) exec "$REAL_PY" "\$@" ;;
+esac
+S3SLOW
+chmod +x "$S3_READ_BIN/python3"
+rm -f "$S3_READ_HOME/.cache/artifact-sftp/remote-s3/codex/private/s3-slow/index.html" "$S3_READ_HOME/.cache/artifact-sftp/remote-s3/codex/private/s3-slow/history.bundle"
+t0=$(date +%s)
+slow_rc=0
+slow_out=$(env HOME="$S3_READ_HOME" PATH="$S3_READ_BIN:$PATH" TIER2_FIXTURE="$TIER2_FIXTURE" \
+  bash "$READ" 'https://artifacts.example/codex/private/s3-slow/' 2>"$WORK/err") || slow_rc=$?
+elapsed_slow=$(( $(date +%s) - t0 ))
+if [ "$slow_rc" -eq 0 ] && [ -f "$slow_out" ] && [ "$elapsed_slow" -lt 8 ]; then
+  echo "PASS tier 2 bounds stalling bundle sync (${elapsed_slow}s < 8s)"
+else
+  echo "FAIL: tier 2 slow bundle sync (rc=$slow_rc elapsed=${elapsed_slow}s out='$slow_out')"; sed 's/^/  | /' "$WORK/err"; fails=$((fails+1))
+fi
+
 if [ "$fails" -eq 0 ]; then
   echo "ALL CHECKS PASSED"
 else

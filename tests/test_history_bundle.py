@@ -97,9 +97,12 @@ class HistoryBundleTests(unittest.TestCase):
             self.assertEqual(el.returncode, 0, el.stderr)
             self.assertEqual(out_latest.read_bytes(), v2_html.read_bytes())
 
-            # Verify deterministic commit identity
+            # Verify deterministic commit identity even when init.defaultBranch is master
             clone_dir = root / "clone"
-            subprocess.run(["git", "clone", "-q", str(bundle), str(clone_dir)], check=True)
+            subprocess.run(
+                ["git", "-c", "init.defaultBranch=master", "clone", "-q", str(bundle), str(clone_dir)],
+                check=True,
+            )
             ident = subprocess.run(
                 ["git", "-C", str(clone_dir), "log", "--format=%an <%ae> | %cn <%ce>"],
                 capture_output=True,
@@ -325,25 +328,60 @@ class HistoryBundleTests(unittest.TestCase):
             self.assertEqual(_run_cli("commit", str(v2), str(existing), "2", "20261222T020000Z").returncode, 0)
             self.assertEqual(_run_cli("commit", str(v3), str(existing), "3", "20261222T030000Z", str(existing)).returncode, 0)
 
-            manifest = root / "manifest.json"
-            manifest.write_text(json.dumps([
+            # Divergent same-version snapshot vs existing bundle fails closed
+            conflict_manifest = root / "conflict-manifest.json"
+            conflict_manifest.write_text(json.dumps([
                 {"version": 1, "timestamp": "20261222T010000Z", "path": str(v1)},
                 {"version": 2, "timestamp": "20261222T020000Z", "path": str(v2_alt)},
             ]), encoding="utf-8")
+            conflict_res = _run_cli("import-series", str(conflict_manifest), str(root / "bad-conf.bundle"), str(existing))
+            self.assertEqual(conflict_res.returncode, 4)
+            self.assertIn("conflicting history for v2", conflict_res.stderr)
+
+            # Divergent duplicate version inside manifest itself fails closed
+            dup_conflict = root / "dup-conflict.json"
+            dup_conflict.write_text(json.dumps([
+                {"version": 2, "timestamp": "20261222T020000Z", "path": str(v2)},
+                {"version": 2, "timestamp": "20261222T020500Z", "path": str(v2_alt)},
+            ]), encoding="utf-8")
+            dup_res = _run_cli("import-series", str(dup_conflict), str(root / "bad-dup.bundle"))
+            self.assertEqual(dup_res.returncode, 4)
+            self.assertIn("conflicting duplicate version v2", dup_res.stderr)
+
+            # Identical bytes sharing v2 deduplicate cleanly; disjoint seed bundles merge cleanly
+            v2_same = root / "v2-same.html"
+            v2_same.write_bytes(v2.read_bytes())
+            second_seed = root / "second.bundle"
+            v4 = root / "v4.html"
+            v4.write_text("<html>v4</html>", encoding="utf-8")
+            self.assertEqual(_run_cli("commit", str(v4), str(second_seed), "4", "20261222T040000Z").returncode, 0)
+
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps([
+                {"version": 1, "timestamp": "20261222T010000Z", "path": str(v1)},
+                {"version": 2, "timestamp": "20261222T020000Z", "path": str(v2_same)},
+            ]), encoding="utf-8")
             out_bundle = root / "merged.bundle"
-            res = _run_cli("import-series", str(manifest), str(out_bundle), str(existing))
+            res = _run_cli("import-series", str(manifest), str(out_bundle), str(existing), str(second_seed))
             self.assertEqual(res.returncode, 0, res.stderr)
             summary = json.loads(res.stdout)
-            self.assertEqual(summary["versions"], [1, 2, 3])
-            self.assertEqual(summary["latest_version"], 3)
-            self.assertEqual(summary["commits"], 3)
+            self.assertEqual(summary["versions"], [1, 2, 3, 4])
+            self.assertEqual(summary["latest_version"], 4)
+            self.assertEqual(summary["commits"], 4)
 
-            # Verify existing bundle entry won for v2 and v1/v3 match byte-for-byte
-            for ver, want in ((1, v1.read_bytes()), (2, v2.read_bytes()), (3, v3.read_bytes())):
+            # Verify every merged version matches byte-for-byte
+            for ver, want in ((1, v1.read_bytes()), (2, v2.read_bytes()), (3, v3.read_bytes()), (4, v4.read_bytes())):
                 extracted = root / f"ex-{ver}.html"
                 r = _run_cli("extract", str(out_bundle), str(ver), str(extracted))
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(extracted.read_bytes(), want)
+
+            # Divergent seed bundles fail closed
+            div_seed = root / "div.bundle"
+            self.assertEqual(_run_cli("commit", str(v2_alt), str(div_seed), "2", "20261222T020000Z").returncode, 0)
+            div_res = _run_cli("import-series", str(manifest), str(root / "bad-div.bundle"), str(existing), str(div_seed))
+            self.assertEqual(div_res.returncode, 4)
+            self.assertIn("conflicting history for v2", div_res.stderr)
 
             # Symlink in manifest is rejected
             sym = root / "sym.html"

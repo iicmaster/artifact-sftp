@@ -1023,6 +1023,35 @@ class ArtifactSftpMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(draft["size"], 0)
         self.assertEqual(len(draft["sha256"]), 64)
 
+    async def test_list_inventory_counts_legacy_candidates_before_limit_slice(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp)
+            # "alpha" sorts first and uses a clean index.html only (no legacy snapshots)
+            alpha = project / "docs/artifacts/codex/private/alpha"
+            alpha.mkdir(parents=True)
+            (alpha / "index.html").write_text("<html>alpha</html>", encoding="utf-8")
+            # "zeta" sorts second and has a legacy snapshot
+            zeta = project / "docs/artifacts/codex/private/zeta"
+            zeta.mkdir(parents=True)
+            (zeta / "index.html").write_text("<html>zeta</html>", encoding="utf-8")
+            (zeta / "zeta--1--20260801T000000Z.html").write_text("<html>zeta</html>", encoding="utf-8")
+
+            server = build_server(ArtifactSftpService(plugin_root=ROOT, runner=FakeRunner(), start_cwd=project))
+            response = await self.call(
+                server,
+                "artifact_sftp_list",
+                {"project_path": str(project), "limit": 1},
+            )
+
+        self.assertFalse(response.is_error)
+        result = response.structured_content["result"]
+        self.assertTrue(result["artifacts_truncated"])
+        self.assertEqual(result["total_artifacts_count"], 2)
+        self.assertEqual(len(result["artifacts"]), 1)
+        self.assertEqual(result["artifacts"][0]["slug"], "alpha")
+        self.assertEqual(result["legacy_migration_candidates_count"], 1)
+        self.assertIn("artifact_sftp_migrate", result["next_action_hint"])
+
     async def test_list_inventory_reports_history_bundle_metadata_and_version(self) -> None:
         import os
         import subprocess

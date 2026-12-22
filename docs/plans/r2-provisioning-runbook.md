@@ -10,7 +10,7 @@
 
 | Fact | Evidence |
 |---|---|
-| Active profile is still **legacy SFTP** (password auth), READY, remote preflight `verified` | `artifact_sftp.setup(verify_connection=true)` → `auth: password`, `READY`, `remote_connection.status: verified`; no `PROFILE_VERSION` line | <!-- pragma: allowlist secret -->
+| Active profile is still **legacy SFTP** (password auth), READY, remote preflight `verified` | `artifact_sftp_setup(verify_connection=true)` → `auth: password`, `READY`, `remote_connection.status: verified`; no `PROFILE_VERSION` line | <!-- pragma: allowlist secret -->
 | R2 bucket **`pundai`** exists (APAC, Standard, created 2024-05-29), no `r2.dev` indication | `GET /accounts/{id}/r2/buckets` + `/r2/buckets/pundai` |
 | Access app **`Artifacts all tools private`** already covers `artifacts.ngs.bz/*/private/*` | `GET /accounts/{id}/access/apps` |
 | **No** Access app for a new R2 hostname yet | same listing — only `artifacts.ngs.bz` + two `thclaws.ngs.bz` apps |
@@ -91,11 +91,11 @@ printf '%s\n' "$CLOUDFLARE_SECRET_ACCESS_KEY" | \
 ## 6. Post-switch verification
 
 **Agent can verify (MCP only):**
-- `artifact_sftp.setup(verify_connection=true)` → must report `storage driver: s3` and `profile version: v1 project namespace`, remote preflight `verified`.
-- A private canary publish → the v1 pre-flight anonymous probe must show the R2 host is Access-gated; `exit 7` = exposed (stop), `exit 8` = inconclusive (stop) — both mean "nothing uploaded".
+- `artifact_sftp_setup(verify_connection=true)` → must report `storage driver: s3` and `profile version: v1 project namespace`, remote preflight `verified`.
+- A private canary publish → the v1 pre-flight anonymous probes must show BOTH `/<project>/private/` AND `/_history/<project>/private/<slug>.bundle` are blocked/Access-gated; `exit 7` = exposed (stop), `exit 8` = inconclusive (stop) — both mean "nothing uploaded".
 
 **Owner must verify (dashboard, not provable by MCP):**
-- `r2.dev` disabled; custom domain **Active**; Access app covers `r2-artifacts.ngs.bz/*/private/*`; Transform Rule deployed; `artifacts.ngs.bz` DNS untouched.
+- `r2.dev` disabled; custom domain **Active**; Access app covers `r2-artifacts.ngs.bz/*/private/*`; **WAF block rule or Cloudflare Access rule explicitly blocks `r2-artifacts.ngs.bz/_history/*`** (returning `403` or Access redirect — note that `/*/private/*` does NOT match the three-segment `/_history/<project>/private/*` path!); Transform Rule deployed; `artifacts.ngs.bz` DNS untouched.
 
 ---
 
@@ -109,7 +109,7 @@ cp ~/.config/artifact-sftp/config.bak-<stamp>.XXXXXX ~/.config/artifact-sftp/con
 chmod 600 ~/.config/artifact-sftp/config
 ```
 
-Then `artifact_sftp.setup` reports `auth: password` / `profile: legacy` again. Legacy artifacts on `artifacts.ngs.bz` never moved, so they keep resolving throughout.
+Then `artifact_sftp_setup` reports `auth: password` / `profile: legacy` again. Legacy artifacts on `artifacts.ngs.bz` never moved, so they keep resolving throughout.
 
 ---
 

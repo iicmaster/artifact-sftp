@@ -384,15 +384,36 @@ class _SftpSource:
             raise RuntimeError(f"OpenSSH SFTP unreachable deleting {hkey}")
 
 
-def _atomic_mirror(local_dir: Path, index_bytes: bytes, bundle_bytes: bytes) -> None:
-    # Reject symlinked path components from docs onward if already present.
-    for cur in (local_dir, *local_dir.parents):
-        if cur.name == "docs" or cur.name == "artifacts":
-            if cur.is_symlink():
-                raise RuntimeError(f"refusing symlinked local mirror path: {cur}")
-        if cur.name == "docs":
-            break
+def _atomic_mirror(
+    project_path: Path,
+    dst_ns: str,
+    vis: str,
+    slug: str,
+    index_bytes: bytes,
+    bundle_bytes: bytes,
+) -> Path:
+    # Reject symlinked or non-directory path components from docs onward before mkdir.
+    docs_dir = project_path / "docs"
+    components = [
+        docs_dir,
+        docs_dir / "artifacts",
+        docs_dir / "artifacts" / dst_ns,
+        docs_dir / "artifacts" / dst_ns / vis,
+        docs_dir / "artifacts" / dst_ns / vis / slug,
+    ]
+    for cur in components:
+        if cur.is_symlink():
+            raise RuntimeError(f"refusing symlinked local mirror path: {cur}")
+        if cur.exists() and not cur.is_dir():
+            raise RuntimeError(f"local mirror path is not a directory: {cur}")
+    local_dir = components[-1]
     local_dir.mkdir(parents=True, exist_ok=True)
+    proj_resolved = project_path.resolve(strict=True)
+    for cur in components:
+        if cur.is_symlink():
+            raise RuntimeError(f"refusing symlinked local mirror path: {cur}")
+    if not local_dir.resolve(strict=True).is_relative_to(proj_resolved):
+        raise RuntimeError(f"refusing local mirror path outside project: {local_dir}")
     for target, data in ((local_dir / "index.html", index_bytes), (local_dir / "history.bundle", bundle_bytes)):
         if target.is_symlink():
             raise RuntimeError(f"refusing symlinked local mirror file: {target}")
@@ -405,6 +426,7 @@ def _atomic_mirror(local_dir: Path, index_bytes: bytes, bundle_bytes: bytes) -> 
         except Exception:
             Path(tmp_name).unlink(missing_ok=True)
             raise
+    return local_dir
 
 
 def _build_bundle_with_helper(
@@ -473,8 +495,9 @@ def _migrate_slug(
     target_index_key = f"{dst_ns}/{vis}/{slug}/index.html"
     target_bundle_key = f"_history/{dst_ns}/{vis}/{slug}.bundle"
 
-    # Check target R2 existence (read-only).
-    target_index_exists = target_s3.head_object(target_index_key)
+    # Check target R2 existence and capture ETags for CAS (read-only).
+    target_index_etag = target_s3.head_object_etag(target_index_key)
+    target_index_exists = target_index_etag is not None
     target_bundle_bytes, target_bundle_etag = target_s3.get_object_with_etag(
         target_bundle_key, max_bytes=MAX_BUNDLE_BYTES
     )
@@ -555,8 +578,8 @@ def _migrate_slug(
             }
         seed_bundle: Path | None = src_bundle_local if b_st == "present" else None
 
-        # 3. Download all legacy snapshots from SFTP
-        entries_by_ver: dict[int, tuple[str, Path]] = {}
+        # 3. Download all legacy snapshots from SFTP and fail closed on same-version conflicts.
+        entries_by_ver: dict[int, tuple[str, Path, str]] = {}
         for sname in src_snaps:
             m = SNAPSHOT_RE.fullmatch(sname)
             assert m is not None
@@ -576,12 +599,26 @@ def _migrate_slug(
                     "error_code": "source_snapshot_failed",
                     "error": s_err or f"could not download snapshot {sname}",
                 }
-            entries_by_ver[ver] = (ts, snap_local)
+            s_digest = _sha256_file(snap_local)
+            existing = entries_by_ver.get(ver)
+            if existing is not None:
+                if existing[2] != s_digest:
+                    return {
+                        "source": f"{src_ns}/{vis}/{slug}",
+                        "target": f"{dst_ns}/{vis}/{slug}",
+                        "status": "failed",
+                        "error_code": "version_conflict",
+                        "error": f"conflicting source snapshots for v{ver}: {existing[1].name} vs {sname}",
+                    }
+                if ts < existing[0]:
+                    entries_by_ver[ver] = (ts, snap_local, s_digest)
+            else:
+                entries_by_ver[ver] = (ts, snap_local, s_digest)
 
         # Ensure live index.html is represented in the bundle history.
         idx_hash = _sha256_bytes(index_bytes)
         max_ver = max(entries_by_ver.keys(), default=0)
-        snap_top_hash = _sha256_file(entries_by_ver[max_ver][1]) if max_ver in entries_by_ver else ""
+        snap_top_hash = entries_by_ver[max_ver][2] if max_ver in entries_by_ver else ""
         head_hash = ""
         if seed_bundle is not None:
             head_info = _inspect_bundle_head(hb_mod, seed_bundle)
@@ -589,11 +626,11 @@ def _migrate_slug(
                 max_ver = max(max_ver, head_info[0])
                 head_hash = head_info[1]
         if max_ver == 0 or (idx_hash != snap_top_hash and (not head_hash or idx_hash != head_hash)):
-            entries_by_ver[max_ver + 1] = (_utc_ts_from_epoch(idx_mtime), index_local)
+            entries_by_ver[max_ver + 1] = (_utc_ts_from_epoch(idx_mtime), index_local, idx_hash)
 
         manifest = [
             {"version": ver, "timestamp": ts, "path": str(path)}
-            for ver, (ts, path) in sorted(entries_by_ver.items())
+            for ver, (ts, path, _digest) in sorted(entries_by_ver.items())
         ]
         manifest_path = work / "manifest.json"
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -610,7 +647,7 @@ def _migrate_slug(
                 "error": f"bundle exceeds {MAX_BUNDLE_BYTES} byte limit",
             }
 
-        # 4. Upload bundle FIRST to R2 with conditional header (If-None-Match: * or If-Match: <etag>)
+        # 4–5. Atomically commit bundle FIRST, then index.html ONLY with CAS guard against stale overwrites.
         if target_bundle_bytes is not None:
             if not target_bundle_etag:
                 return {
@@ -620,20 +657,20 @@ def _migrate_slug(
                     "error_code": "missing_target_etag",
                     "error": "existing target R2 bundle returned no ETag",
                 }
-            if_match = target_bundle_etag
-            if_none_match = None
+            bundle_cond = target_bundle_etag
         else:
-            if_match = None
-            if_none_match = "*"
+            bundle_cond = "*"
+        index_cond = target_index_etag if target_index_etag else "*"
 
         try:
-            target_s3.put_object_conditional(
+            target_s3.publish_bundle_and_index(
                 target_bundle_key,
                 bundle_bytes,
-                content_type="application/octet-stream",
-                cache_control="private, no-store",
-                if_match=if_match,
-                if_none_match=if_none_match,
+                bundle_cond,
+                target_index_key,
+                index_bytes,
+                index_cond,
+                visibility=vis,
             )
         except SystemExit as exc:
             err_code = "bundle_conflict" if exc.code == 5 else "r2_upload_failed"
@@ -642,25 +679,7 @@ def _migrate_slug(
                 "target": f"{dst_ns}/{vis}/{slug}",
                 "status": "failed",
                 "error_code": err_code,
-                "error": f"R2 conditional bundle PUT failed (exit {exc.code})",
-            }
-
-        # 5. Upload index.html ONLY (never legacy --<v>--<ts>.html)
-        cache_control = "public, max-age=300" if vis == "public" else "private, no-cache"
-        try:
-            target_s3.put_object(
-                target_index_key,
-                index_bytes,
-                content_type="text/html; charset=utf-8",
-                cache_control=cache_control,
-            )
-        except SystemExit as exc:
-            return {
-                "source": f"{src_ns}/{vis}/{slug}",
-                "target": f"{dst_ns}/{vis}/{slug}",
-                "status": "failed",
-                "error_code": "r2_upload_failed",
-                "error": f"R2 index PUT failed (exit {exc.code})",
+                "error": f"R2 CAS bundle+index publish failed (exit {exc.code})",
             }
 
         # 6. Post-upload SHA-256 read-back verification (blocks --delete-source on mismatch)
@@ -698,8 +717,7 @@ def _migrate_slug(
         # 7. Optional local mirror
         mirrored_to = None
         if project_path is not None:
-            mirror_dir = project_path / "docs" / "artifacts" / dst_ns / vis / slug
-            _atomic_mirror(mirror_dir, index_bytes, bundle_bytes)
+            mirror_dir = _atomic_mirror(project_path, dst_ns, vis, slug, index_bytes, bundle_bytes)
             mirrored_to = str(mirror_dir)
 
         # 8. Optional SFTP cleanup (ONLY after verified R2 upload)

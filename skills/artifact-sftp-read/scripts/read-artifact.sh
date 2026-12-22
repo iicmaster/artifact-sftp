@@ -23,6 +23,8 @@ fi
 CONFIG="$HOME/.config/artifact-sftp/config"
 MAX_BYTES=$((5 * 1024 * 1024))
 MAX_BUNDLE_BYTES=$((10 * 1024 * 1024))
+READ_BUDGET_SECS=15
+READ_START_EPOCH=$(date +%s)
 
 usage() {
   cat <<'EOF'
@@ -351,54 +353,68 @@ TMP_DOWNLOAD=''
 chmod 0600 "$CACHE_FILE"
 
 # Best-effort sync of the remote Git history bundle alongside index.html.
-# A missing bundle (404/ENOENT) or sync error must never fail the HTML read.
+# A missing bundle (404/ENOENT), slow sync, or error must never fail or time out the HTML read.
 if [ "$target_file" = 'index.html' ]; then
-  SYNC_BUNDLE_TMP=$(mktemp "$CACHE_DIR/bundle.XXXXXX" 2>/dev/null || true)
-  if [ -n "$SYNC_BUNDLE_TMP" ]; then
-    chmod 0600 "$SYNC_BUNDLE_TMP" 2>/dev/null || true
-    b_rc=0
-    HISTORY_HELPER="$SCRIPT_DIR/../../artifact-sftp/scripts/history_bundle.py"
-    if [ -n "${ARTIFACT_SFTP_PLUGIN_ROOT:-}" ] && [ -f "$ARTIFACT_SFTP_PLUGIN_ROOT/skills/artifact-sftp/scripts/history_bundle.py" ]; then
-      HISTORY_HELPER="$ARTIFACT_SFTP_PLUGIN_ROOT/skills/artifact-sftp/scripts/history_bundle.py"
-    fi
-    if [ "$STORAGE_DRIVER" = "s3" ]; then
-      _timeout 30 "$PY" "$S3_HELPER" get_bundle "_history/$tool/$vis/$slug.bundle" "$SYNC_BUNDLE_TMP" >/dev/null 2>/dev/null || b_rc=$?
-    elif [ "$USE_PY" = 1 ]; then
-      _timeout 30 "$PY" "$HELPER" get "$REMOTE_DIR/_history/$tool/$vis/$slug.bundle" "$SYNC_BUNDLE_TMP" >/dev/null 2>/dev/null || b_rc=$?
-    else
-      B_BATCH=$(mktemp 2>/dev/null || true)
-      if [ -n "$B_BATCH" ]; then
-        printf -- 'get "%s/_history/%s/%s/%s.bundle" "%s"\n' "$REMOTE_DIR" "$tool" "$vis" "$slug" "$SYNC_BUNDLE_TMP" > "$B_BATCH"
-        _timeout 30 sftp -q "${SSH_OPTS[@]}" -b "$B_BATCH" "$SFTP_USER@$SFTP_HOST" >/dev/null 2>/dev/null || b_rc=$?
-        rm -f "$B_BATCH"; B_BATCH=''
-      else
-        b_rc=1
+  elapsed=$(( $(date +%s) - READ_START_EPOCH ))
+  rem=$(( READ_BUDGET_SECS - elapsed ))
+  if [ "$rem" -gt 1 ]; then
+    dl_cap=$rem
+    [ "$dl_cap" -gt 5 ] && dl_cap=5
+    SYNC_BUNDLE_TMP=$(mktemp "$CACHE_DIR/bundle.XXXXXX" 2>/dev/null || true)
+    if [ -n "$SYNC_BUNDLE_TMP" ]; then
+      chmod 0600 "$SYNC_BUNDLE_TMP" 2>/dev/null || true
+      b_rc=0
+      HISTORY_HELPER="$SCRIPT_DIR/../../artifact-sftp/scripts/history_bundle.py"
+      if [ -n "${ARTIFACT_SFTP_PLUGIN_ROOT:-}" ] && [ -f "$ARTIFACT_SFTP_PLUGIN_ROOT/skills/artifact-sftp/scripts/history_bundle.py" ]; then
+        HISTORY_HELPER="$ARTIFACT_SFTP_PLUGIN_ROOT/skills/artifact-sftp/scripts/history_bundle.py"
       fi
-    fi
-    if [ "$b_rc" -eq 0 ] && [ -s "$SYNC_BUNDLE_TMP" ]; then
-      b_size=$(_stat_size "$SYNC_BUNDLE_TMP" 2>/dev/null || true)
-      case "$b_size" in
-        ''|*[!0-9]*) rm -f "$SYNC_BUNDLE_TMP" ;;
-        *)
-          if [ "$b_size" -le "$MAX_BUNDLE_BYTES" ] && [ ! -d "$CACHE_DIR/history.bundle" ] && [ ! -L "$CACHE_DIR/history.bundle" ]; then
-            if [ -f "$HISTORY_HELPER" ] && command -v git >/dev/null 2>&1; then
-              if _timeout 30 "$PY" "$HISTORY_HELPER" inspect "$SYNC_BUNDLE_TMP" >/dev/null 2>/dev/null; then
-                mv -f "$SYNC_BUNDLE_TMP" "$CACHE_DIR/history.bundle" 2>/dev/null && chmod 0600 "$CACHE_DIR/history.bundle" 2>/dev/null || rm -f "$SYNC_BUNDLE_TMP"
+      if [ "$STORAGE_DRIVER" = "s3" ]; then
+        _timeout "$dl_cap" "$PY" "$S3_HELPER" get_bundle "_history/$tool/$vis/$slug.bundle" "$SYNC_BUNDLE_TMP" >/dev/null 2>/dev/null || b_rc=$?
+      elif [ "$USE_PY" = 1 ]; then
+        _timeout "$dl_cap" "$PY" "$HELPER" get "$REMOTE_DIR/_history/$tool/$vis/$slug.bundle" "$SYNC_BUNDLE_TMP" >/dev/null 2>/dev/null || b_rc=$?
+      else
+        B_BATCH=$(mktemp 2>/dev/null || true)
+        if [ -n "$B_BATCH" ]; then
+          printf -- 'get "%s/_history/%s/%s/%s.bundle" "%s"\n' "$REMOTE_DIR" "$tool" "$vis" "$slug" "$SYNC_BUNDLE_TMP" > "$B_BATCH"
+          _timeout "$dl_cap" sftp -q -o "ConnectTimeout=$dl_cap" "${SSH_OPTS[@]}" -b "$B_BATCH" "$SFTP_USER@$SFTP_HOST" >/dev/null 2>/dev/null || b_rc=$?
+          rm -f "$B_BATCH"; B_BATCH=''
+        else
+          b_rc=1
+        fi
+      fi
+      if [ "$b_rc" -eq 0 ] && [ -s "$SYNC_BUNDLE_TMP" ]; then
+        b_size=$(_stat_size "$SYNC_BUNDLE_TMP" 2>/dev/null || true)
+        case "$b_size" in
+          ''|*[!0-9]*) rm -f "$SYNC_BUNDLE_TMP" ;;
+          *)
+            if [ "$b_size" -le "$MAX_BUNDLE_BYTES" ] && [ ! -d "$CACHE_DIR/history.bundle" ] && [ ! -L "$CACHE_DIR/history.bundle" ]; then
+              if [ -f "$HISTORY_HELPER" ] && command -v git >/dev/null 2>&1; then
+                elapsed2=$(( $(date +%s) - READ_START_EPOCH ))
+                rem2=$(( READ_BUDGET_SECS - elapsed2 ))
+                if [ "$rem2" -gt 0 ]; then
+                  ins_cap=$rem2
+                  [ "$ins_cap" -gt 3 ] && ins_cap=3
+                  if _timeout "$ins_cap" "$PY" "$HISTORY_HELPER" inspect "$SYNC_BUNDLE_TMP" >/dev/null 2>/dev/null; then
+                    mv -f "$SYNC_BUNDLE_TMP" "$CACHE_DIR/history.bundle" 2>/dev/null && chmod 0600 "$CACHE_DIR/history.bundle" 2>/dev/null || rm -f "$SYNC_BUNDLE_TMP"
+                  else
+                    rm -f "$SYNC_BUNDLE_TMP"
+                  fi
+                else
+                  rm -f "$SYNC_BUNDLE_TMP"
+                fi
               else
-                rm -f "$SYNC_BUNDLE_TMP"
+                mv -f "$SYNC_BUNDLE_TMP" "$CACHE_DIR/history.bundle" 2>/dev/null && chmod 0600 "$CACHE_DIR/history.bundle" 2>/dev/null || rm -f "$SYNC_BUNDLE_TMP"
               fi
             else
-              mv -f "$SYNC_BUNDLE_TMP" "$CACHE_DIR/history.bundle" 2>/dev/null && chmod 0600 "$CACHE_DIR/history.bundle" 2>/dev/null || rm -f "$SYNC_BUNDLE_TMP"
+              rm -f "$SYNC_BUNDLE_TMP"
             fi
-          else
-            rm -f "$SYNC_BUNDLE_TMP"
-          fi
-          ;;
-      esac
-    else
-      rm -f "$SYNC_BUNDLE_TMP"
+            ;;
+        esac
+      else
+        rm -f "$SYNC_BUNDLE_TMP"
+      fi
+      SYNC_BUNDLE_TMP=''
     fi
-    SYNC_BUNDLE_TMP=''
   fi
 fi
 

@@ -275,13 +275,14 @@ class HelperContractTests(unittest.TestCase):
         self.sftp.stat_map = {"": object()}
         self.sftp.putfo = lambda flo, remote: puts.append((remote, flo.read()))
         self.sftp.chmod = lambda p, m: chmods.append((p, m))
-        self.sftp.rename = lambda a, b: renames.append((a, b))
+        self.sftp.rename = lambda a, b: (renames.append((a, b)), self.sftp.stat_map.__setitem__(b, types.SimpleNamespace(st_size=len(puts[-1][1]))))
         self.sftp.remove = lambda p: removes.append(p)
         self.run_op(["upload_file", __file__, "/_history/tool/private/slug.bundle"])
         self.assertEqual(len(puts), 1)
-        self.assertEqual(puts[0][0], "/_history/tool/private/slug.bundle.tmp")
-        self.assertEqual(chmods, [("/_history/tool/private/slug.bundle.tmp", 0o600)])
-        self.assertEqual(renames, [("/_history/tool/private/slug.bundle.tmp", "/_history/tool/private/slug.bundle")])
+        tmp_name = puts[0][0]
+        self.assertTrue(tmp_name.startswith("/_history/tool/private/slug.bundle.tmp."))
+        self.assertEqual(chmods, [(tmp_name, 0o600)])
+        self.assertEqual(renames, [(tmp_name, "/_history/tool/private/slug.bundle")])
         self.run_op(["delete_file", "/_history/tool/private/slug.bundle"])
         self.assertIn("/_history/tool/private/slug.bundle", removes)
 
@@ -293,13 +294,51 @@ class HelperContractTests(unittest.TestCase):
         self.sftp.remove = lambda p: (_ for _ in ()).throw(IOError(errno.EACCES, "Permission denied"))
         self.assert_exit(["delete_file", "/_history/tool/private/denied.bundle"], 4)
 
+    def test_upload_file_backup_swap_restores_original_on_rename_failure(self):
+        target = "/_history/tool/private/existing.bundle"
+        files = {target: b"OLD_BUNDLE_DATA"}
+        self.sftp.stat_map = {"": object(), target: types.SimpleNamespace(st_size=len(files[target]))}
+        removes = []
+
+        def _putfo(flo, remote):
+            data = flo.read()
+            files[remote] = data
+            self.sftp.stat_map[remote] = types.SimpleNamespace(st_size=len(data))
+
+        def _stat(p):
+            if p not in self.sftp.stat_map:
+                raise IOError(errno.ENOENT, "No such file or directory")
+            return self.sftp.stat_map[p]
+
+        def _rename(src, dst):
+            if ".tmp." in src and dst == target:
+                raise IOError("simulated rename failure")
+            files[dst] = files.pop(src)
+            self.sftp.stat_map[dst] = self.sftp.stat_map.pop(src)
+
+        self.sftp.putfo = _putfo
+        self.sftp.stat = _stat
+        self.sftp.rename = _rename
+        self.sftp.remove = lambda p: (removes.append(p), files.pop(p, None), self.sftp.stat_map.pop(p, None))
+        self.sftp.posix_rename = lambda a, b: (_ for _ in ()).throw(IOError("unsupported"))
+
+        with self.assertRaises(IOError):
+            self.run_op(["upload_file", __file__, target])
+        # Original bundle must be restored and never deleted prior to install
+        self.assertEqual(files.get(target), b"OLD_BUNDLE_DATA")
+        self.assertNotIn(target, removes)
+        self.assertEqual([k for k in files if ".tmp." in k or ".bak." in k], [])
+
     def test_upload_file_prefers_posix_rename_and_rejects_bad_rfile(self):
         posix_renames = []
+        file_len = os.path.getsize(__file__)
         self.sftp.stat_map = {"": object()}
         self.sftp.putfo = lambda flo, remote: None
-        self.sftp.posix_rename = lambda a, b: posix_renames.append((a, b))
+        self.sftp.posix_rename = lambda a, b: (posix_renames.append((a, b)), self.sftp.stat_map.__setitem__(b, types.SimpleNamespace(st_size=file_len)))
         self.run_op(["upload_file", __file__, "/_history/tool/private/slug.bundle"])
-        self.assertEqual(posix_renames, [("/_history/tool/private/slug.bundle.tmp", "/_history/tool/private/slug.bundle")])
+        self.assertEqual(len(posix_renames), 1)
+        self.assertTrue(posix_renames[0][0].startswith("/_history/tool/private/slug.bundle.tmp."))
+        self.assertEqual(posix_renames[0][1], "/_history/tool/private/slug.bundle")
         self.assert_exit(["upload_file", __file__, "/_history/../evil.bundle"], 2)
         self.assert_exit(["delete_file", "/_history/dir/"], 2)
 

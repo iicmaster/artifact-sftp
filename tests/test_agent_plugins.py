@@ -232,6 +232,21 @@ def check_mcp_only_agent_routing() -> None:
         if leaked:
             fail(f"{skill_path.relative_to(ROOT)} must not teach direct internal scripts: {leaked}")
 
+    retired_tool_re = re.compile(r"\bartifact_sftp\.(?:status|setup|publish|unpublish|read|list|migrate)\b")
+    checked_docs = [
+        ROOT / "AGENTS.md",
+        ROOT / "README.md",
+        ROOT / "README.th.md",
+        ROOT / "docs/setup.md",
+        ROOT / "docs/plans/r2-provisioning-runbook.md",
+        *sorted((ROOT / "skills").glob("*/SKILL.md")),
+    ]
+    for doc_path in checked_docs:
+        doc_text = doc_path.read_text(encoding="utf-8")
+        stale = sorted(set(retired_tool_re.findall(doc_text)))
+        if stale:
+            fail(f"{doc_path.relative_to(ROOT)} references retired dotted MCP tool name(s): {stale}")
+
 
 def test_manifest_conformance() -> None:
     check_manifest()

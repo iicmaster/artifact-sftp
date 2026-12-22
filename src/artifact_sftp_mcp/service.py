@@ -835,6 +835,9 @@ class ArtifactSftpService:
                             "_latest_snapshot_path": snapshots[-1][2] if snapshots else None,
                         })
 
+        legacy_migration_candidates_count = sum(
+            1 for item in artifacts if int(item["snapshot_count"]) > 0
+        )
         total_artifacts_count = len(artifacts)
         artifacts_truncated = total_artifacts_count > clamped_limit
         if artifacts_truncated:
@@ -915,9 +918,6 @@ class ArtifactSftpService:
             if local_drafts_truncated:
                 break
 
-        legacy_migration_candidates_count = sum(
-            1 for item in artifacts if int(item["snapshot_count"]) > 0
-        )
         next_action_hint = (
             f"{legacy_migration_candidates_count} artifact(s) still store duplicate legacy snapshots; "
             "call artifact_sftp_migrate with dry_run=true to preview compacting them into history.bundle."
