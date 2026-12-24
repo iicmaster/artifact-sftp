@@ -9,6 +9,7 @@ RUN pip install --no-cache-dir --disable-pip-version-check uv==0.12.3 \
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md LICENSE plugin.json ./
 COPY src ./src
+# The whole directory: the plugin root is recognised by publish.sh, though only s3_helper.py is used.
 COPY skills/artifact-sftp/scripts ./skills/artifact-sftp/scripts
 RUN uv sync --locked --no-dev --no-editable
 

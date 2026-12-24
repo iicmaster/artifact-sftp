@@ -18,9 +18,11 @@ import importlib.util
 import os
 import re
 import sys
+import threading
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
+from http.client import HTTPException
 from importlib.metadata import version as _package_version
 from typing import Any, Mapping, Protocol
 from urllib.parse import urlsplit
@@ -47,7 +49,8 @@ from .service import (
 
 ACCESS_HEADER = b"cf-access-jwt-assertion"
 MCP_PATH = "/mcp"
-MAX_LIST_PAGES = 20  # 1,000 keys a page; stops a runaway prefix, reported as incomplete
+MAX_LIST_PAGES = 100  # storage requests one list call may make, 1,000 keys each
+MAX_CONCURRENT_CALLS = 4  # a read holds a whole page (up to 5 MiB) and its text in memory
 HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
 
@@ -86,7 +89,10 @@ class RemoteConfig:
         if missing:
             raise ConfigError(f"missing required environment: {', '.join(missing)}")
         for name in ("S3_ENDPOINT", "PUBLIC_BASE_URL"):
-            parts = urlsplit(values[name])
+            try:
+                parts = urlsplit(values[name])
+            except ValueError:
+                raise ConfigError(f"{name} must be an https origin with no path") from None
             if parts.scheme != "https" or not parts.netloc or parts.path.strip("/") or parts.query or parts.fragment:
                 raise ConfigError(f"{name} must be an https origin with no path")
         for name in ("ARTIFACT_REMOTE_PUBLIC_HOST", "ARTIFACT_REMOTE_ACCESS_TEAM_DOMAIN"):
@@ -111,13 +117,31 @@ class RemoteConfig:
 # --- Sign-in -----------------------------------------------------------------
 
 
+class _AccessKeys(jwt.PyJWKClient):
+    """Report every unusable key-set reply as the outage it is, never as a bad token."""
+
+    def fetch_data(self) -> Any:
+        try:
+            data = super().fetch_data()
+            if not isinstance(data, dict):
+                raise ValueError("not a key set")
+            jwt.PyJWKSet.from_dict(data)
+            return data
+        except jwt.PyJWKClientConnectionError:
+            raise
+        except (ValueError, OSError, HTTPException, jwt.PyJWTError) as exc:
+            if self.jwk_set_cache is not None:
+                self.jwk_set_cache.put(None)  # type: ignore[arg-type]  # clears what the parent just cached
+            raise jwt.PyJWKClientConnectionError("the sign-in key set is unusable") from exc
+
+
 class AccessVerifier:
     """Verify Cloudflare Access application tokens against the team's published keys."""
 
     def __init__(self, team_domain: str, audience: str) -> None:
         self._issuer = f"https://{team_domain}"
         self._audience = audience
-        self._keys = jwt.PyJWKClient(
+        self._keys = _AccessKeys(
             f"{self._issuer}/cdn-cgi/access/certs",
             headers={"User-Agent": "artifact-sftp-remote"},
             timeout=10,
@@ -183,6 +207,14 @@ class StoredObject:
     last_modified: str
 
 
+@dataclass(frozen=True)
+class Listing:
+    objects: list[StoredObject]
+    prefixes: list[str]
+    complete: bool
+    pages: int  # storage requests made
+
+
 class R2Reader:
     """GET-only view of the bucket, over the publisher's own SigV4 client."""
 
@@ -210,14 +242,12 @@ class R2Reader:
             raise StorageError(f"GET answered {status}")
         return body
 
-    def list(self, prefix: str, *, delimiter: str = "") -> tuple[list[StoredObject], list[str], bool]:
-        """Return objects, common prefixes, and whether the listing is complete."""
-
+    def list(self, prefix: str, *, delimiter: str = "", max_pages: int = MAX_LIST_PAGES) -> Listing:
         objects: list[StoredObject] = []
         prefixes: list[str] = []
         params = {"list-type": "2", "prefix": prefix, "delimiter": delimiter}
         params = {name: value for name, value in params.items() if value}
-        for _ in range(MAX_LIST_PAGES):
+        for page in range(1, max_pages + 1):
             status, body = self._get("", params)
             if status != 200:
                 raise StorageError(f"list answered {status}")
@@ -236,17 +266,17 @@ class R2Reader:
             prefixes.extend(item.findtext("{*}Prefix") or "" for item in root.findall("{*}CommonPrefixes"))
             token = root.findtext("{*}NextContinuationToken")
             if root.findtext("{*}IsTruncated") != "true":
-                return objects, prefixes, True
+                return Listing(objects, prefixes, True, page)
             if not token:
-                break
+                return Listing(objects, prefixes, False, page)
             params["continuation-token"] = token
-        return objects, prefixes, False
+        return Listing(objects, prefixes, False, max_pages)
 
 
 class Reader(Protocol):
     def read(self, key: str) -> bytes | None: ...
 
-    def list(self, prefix: str, *, delimiter: str = "") -> tuple[list[StoredObject], list[str], bool]: ...
+    def list(self, prefix: str, *, delimiter: str = "", max_pages: int = MAX_LIST_PAGES) -> Listing: ...
 
 
 # --- HTML to text ------------------------------------------------------------
@@ -326,6 +356,7 @@ class RemoteArtifacts:
     def __init__(self, reader: Reader, viewer_base_url: str) -> None:
         self._reader = reader
         self._base = viewer_base_url
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT_CALLS)
 
     def list_artifacts(
         self, namespace: str | None = None, visibility: str | None = None, limit: int = DEFAULT_LIST_LIMIT
@@ -340,18 +371,31 @@ class RemoteArtifacts:
             return _fail("list", "invalid_limit", f"limit must be between 1 and {MAX_LIST_LIMIT}.",
                          "Request a smaller page.")
         items: list[dict[str, Any]] = []
+        # Storage lists by name, not by date, so finding the newest means reading every listing.
+        # The page budget bounds that work for the whole call; ``limit`` only trims the answer.
+        budget, complete = MAX_LIST_PAGES, True
         try:
-            namespaces, complete = [namespace], True
-            if namespace is None:
-                _, prefixes, complete = self._reader.list("", delimiter="/")
-                namespaces = [name for name in (p.rstrip("/") for p in prefixes) if SLUG_RE.fullmatch(name)]
-            for name in namespaces:
-                for vis in sorted(VISIBILITIES) if visibility is None else [visibility]:
-                    objects, _, whole = self._reader.list(f"{name}/{vis}/")
-                    complete = complete and whole
-                    for item in objects:
+            with self._slots:
+                namespaces = [namespace]
+                if namespace is None:
+                    roots = self._reader.list("", delimiter="/", max_pages=budget)
+                    budget, complete = budget - roots.pages, roots.complete
+                    namespaces = [name for name in (p.rstrip("/") for p in roots.prefixes) if SLUG_RE.fullmatch(name)]
+                visibilities = sorted(VISIBILITIES) if visibility is None else [visibility]
+                for name, vis in ((name, vis) for name in namespaces for vis in visibilities):
+                    if budget < 1:
+                        complete = False
+                        break
+                    found = self._reader.list(f"{name}/{vis}/", max_pages=budget)
+                    budget, complete = budget - found.pages, complete and found.complete
+                    for item in found.objects:
                         parts = item.key.split("/")
-                        if len(parts) != 4 or parts[3] != "index.html" or not SLUG_RE.fullmatch(parts[2]):
+                        if (
+                            len(parts) != 4
+                            or parts[:2] != [name, vis]
+                            or parts[3] != "index.html"
+                            or not SLUG_RE.fullmatch(parts[2])
+                        ):
                             continue
                         items.append(
                             {
@@ -418,14 +462,15 @@ class RemoteArtifacts:
             return _fail("read", "invalid_cursor", "cursor must be a non-negative byte offset.",
                          "Start at cursor=0 or use the prior next_cursor value.")
         namespace, visibility, slug = identity
-        try:
-            raw = self._reader.read(f"{namespace}/{visibility}/{slug}/index.html")
-        except StorageError:
-            return _storage_failure("read")
-        if raw is None:
-            return _fail("read", "artifact_not_found", "No such artifact in this store.",
-                         "Call artifact_remote_list to see what is available.")
-        body = raw if format == "html" else html_to_text(raw.decode("utf-8", errors="replace")).encode("utf-8")
+        with self._slots:
+            try:
+                raw = self._reader.read(f"{namespace}/{visibility}/{slug}/index.html")
+            except StorageError:
+                return _storage_failure("read")
+            if raw is None:
+                return _fail("read", "artifact_not_found", "No such artifact in this store.",
+                             "Call artifact_remote_list to see what is available.")
+            body = raw if format == "html" else html_to_text(raw.decode("utf-8", errors="replace")).encode("utf-8")
         end = min(cursor + max_bytes, len(body))
         # Never split a character: Thai is three bytes each, and a cut one is lost from both chunks.
         while cursor < end < len(body) and body[end] & 0xC0 == 0x80:
@@ -468,7 +513,8 @@ def build_remote_server(artifacts: RemoteArtifacts) -> MCPServer:
         title="List published artifacts",
         description=(
             "List artifacts in object storage, newest first, with url, last_modified, and size. Optionally filter "
-            "by namespace (the first path segment, a project or tool name) and visibility (private or public)."
+            "by namespace (the first path segment, a project or tool name) and visibility (private or public). When "
+            "listing_complete is false the store was too large to scan in one call: filter by namespace."
         ),
         annotations=hints,
     )

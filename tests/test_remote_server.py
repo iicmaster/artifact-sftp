@@ -8,6 +8,7 @@ generated here, and no real artifact, key, or Cloudflare endpoint is involved.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -143,8 +144,47 @@ class ToolTests(unittest.TestCase):
         FakeS3.page_size = 1
         result = self.artifacts.list_artifacts("proj", "private").output.result
         self.assertEqual((result["total"], result["listing_complete"]), (1, True))
-        with unittest.mock.patch.object(remote, "MAX_LIST_PAGES", 1):
-            self.assertFalse(self.artifacts.list_artifacts("proj", "private").output.result["listing_complete"])
+
+    def test_one_list_call_never_exceeds_its_storage_budget(self) -> None:
+        FakeS3.page_size = 1
+        self.artifacts.list_artifacts()
+        full = len(FakeS3.requests)
+        for budget in range(1, full + 1):
+            FakeS3.requests.clear()
+            with unittest.mock.patch.object(remote, "MAX_LIST_PAGES", budget):
+                result = self.artifacts.list_artifacts().output.result
+            self.assertEqual(len(FakeS3.requests), budget)
+            self.assertEqual(result["listing_complete"], budget == full)
+
+    def test_keys_outside_the_requested_prefix_are_ignored(self) -> None:
+        stray = remote.StoredObject("other/private/leak/index.html", 1, "2026-12-24T00:00:00.000Z")
+        with unittest.mock.patch.object(
+            self.artifacts._reader, "list", return_value=remote.Listing([stray], [], True, 1)
+        ):
+            self.assertEqual(self.artifacts.list_artifacts("proj", "private").output.result["artifacts"], [])
+
+    def test_only_a_few_calls_hold_pages_in_memory_at_once(self) -> None:
+        lock, state = threading.Lock(), {"now": 0, "peak": 0}
+
+        def slow_read(key: str) -> bytes:
+            with lock:
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+            time.sleep(0.05)
+            with lock:
+                state["now"] -= 1
+            return b"<p>x</p>"
+
+        with unittest.mock.patch.object(self.artifacts._reader, "read", slow_read):
+            threads = [
+                threading.Thread(target=self.artifacts.read_artifact, args=("proj/private/status",))
+                for _ in range(3 * remote.MAX_CONCURRENT_CALLS)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(state, {"now": 0, "peak": remote.MAX_CONCURRENT_CALLS})
 
     def test_read_returns_text_without_markup_or_scripts(self) -> None:
         result = self.artifacts.read_artifact(f"{BASE}/proj/private/status/").output.result
@@ -243,6 +283,7 @@ class ConfigTests(unittest.TestCase):
     def test_malformed_settings_are_refused_without_echoing_them(self) -> None:
         for name, value in (
             ("S3_ENDPOINT", "http://plain.example"),
+            ("S3_ENDPOINT", "https://[bad"),
             ("PUBLIC_BASE_URL", f"{BASE}/path"),
             ("ARTIFACT_REMOTE_PUBLIC_HOST", f"https://{HOST}"),
             ("ARTIFACT_REMOTE_ACCESS_TEAM_DOMAIN", f"{TEAM}/evil"),
@@ -264,6 +305,42 @@ class ConfigTests(unittest.TestCase):
 
 def rsa_key() -> rsa.RSAPrivateKey:
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+class SignInKeyTests(unittest.TestCase):
+    """An unusable reply from the key endpoint is an outage (503), not a bad token (401)."""
+
+    class Broken(io.BytesIO):
+        def __init__(self, error: Exception) -> None:
+            super().__init__()
+            self.error = error
+
+        def read(self, *args: object) -> bytes:
+            raise self.error
+
+    def test_unusable_key_sets_are_reported_as_an_outage_and_not_remembered(self) -> None:
+        key = rsa_key()
+        jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+        good = json.dumps({"keys": [{**jwk, "kid": "k1", "use": "sig", "alg": "RS256"}]}).encode()
+        now = int(time.time())
+        token = jwt.encode(
+            {"iss": f"https://{TEAM}", "aud": [AUD], "iat": now, "exp": now + 300}, key, "RS256", {"kid": "k1"}
+        )
+        for name, reply in {
+            "html": io.BytesIO(b"<html>blocked</html>"),
+            "not an object": io.BytesIO(b"[]"),
+            "no keys": io.BytesIO(b'{"keys": []}'),
+            "binary": io.BytesIO(b"\xff\xfe\x00"),
+            "cut short": self.Broken(http.client.IncompleteRead(b"")),
+            "reset": self.Broken(ConnectionResetError()),
+        }.items():
+            with self.subTest(name):
+                verifier = remote.AccessVerifier(TEAM, AUD)
+                with unittest.mock.patch("urllib.request.urlopen", return_value=reply):
+                    with self.assertRaises(jwt.PyJWKClientConnectionError):
+                        verifier.verify(token)
+                with unittest.mock.patch("urllib.request.urlopen", return_value=io.BytesIO(good)):
+                    self.assertEqual(verifier.verify(token)["aud"], [AUD])
 
 
 class HttpTests(unittest.TestCase):
@@ -362,6 +439,7 @@ class HttpTests(unittest.TestCase):
             "unknown kid": self.token(kid="k2"),
             "other application": self.token(aud=["b" * 64]),
             "other team": self.token(iss="https://other.cloudflareaccess.com"),
+            "issued in the future": self.token(iat=now + 900, exp=now + 1200),
             "expired": self.token(iat=now - 900, exp=now - 300),
             "no expiry": self.token(exp=None),
             "no audience": self.token(aud=None),
@@ -372,6 +450,21 @@ class HttpTests(unittest.TestCase):
     def test_a_bearer_token_alone_is_not_enough(self) -> None:
         status, _ = self.post("tools/list", token=None, Authorization=f"Bearer {self.token()}")
         self.assertEqual(status, 401)
+
+    def test_two_assertions_are_refused(self) -> None:
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        self.addCleanup(connection.close)
+        connection.putrequest("POST", "/mcp", skip_host=True)
+        for name, value in (("Host", HOST), ("Content-Length", "0")):
+            connection.putheader(name, value)
+        for _ in range(2):
+            connection.putheader("Cf-Access-Jwt-Assertion", self.token())
+        connection.endheaders()
+        self.assertEqual(connection.getresponse().status, 401)
+
+    def test_a_foreign_browser_origin_is_refused(self) -> None:
+        status, _ = self.post("tools/list", token=self.token(), Origin="https://evil.example")
+        self.assertEqual(status, 403)
 
     def test_every_path_is_gated(self) -> None:
         for path in ("/", "/healthz", "/.well-known/oauth-protected-resource"):

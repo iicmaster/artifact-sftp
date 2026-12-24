@@ -22,8 +22,13 @@ Claude ──HTTPS──> Cloudflare Access ──tunnel──> artifact-sftp-re
 | Not exposed | publish, unpublish, migrate, setup, version history (`_history/`), any other object in the bucket |
 | Not readable | pages still on the legacy SFTP host. They appear here once migrated to R2 |
 
-Everyone whom the Access policy admits can read every private artifact in the bucket. The
-policy is the only per-person control, so keep it as narrow as the one on the viewer site.
+Everyone whom the Access policy admits can list the name, date, and size of every private
+artifact in the bucket and read all of them. On the viewer site a person needs the URL first;
+here the list hands it over. The policy is the only per-person control, so keep it as narrow
+as the one on the viewer site.
+
+One list call makes at most 100 storage requests, and at most four calls run at a time. In a
+bucket too large for that, the answer says `listing_complete: false`; filter by namespace.
 
 Text that a page's scripts draw at view time (some charts) is not in the text output.
 
