@@ -2,7 +2,8 @@
 """S3-compatible object storage transport for artifact-sftp (Cloudflare R2, AWS S3, MinIO).
 
 Implements AWS Signature Version 4 (SigV4) using Python standard library with zero external dependencies.
-Reads configuration strictly from ~/.config/artifact-sftp/config (0600) so secrets never land in argv.
+Reads configuration strictly from ~/.config/artifact-sftp/config, or the bound
+project's profiles/<name>/config beside it (0600), so secrets never land in argv.
 
 Operations:
   exists RKEY
@@ -32,6 +33,7 @@ import datetime
 import hashlib
 import hmac
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -65,6 +67,14 @@ def _fail(message, code=EXIT_FAILED):
         # exception's status 1 ("absent").
         pass
     raise SystemExit(code)
+
+
+if "ARTIFACT_SFTP_PROFILE" in os.environ:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", os.environ["ARTIFACT_SFTP_PROFILE"]):
+        _fail("invalid ARTIFACT_SFTP_PROFILE name")
+    CONFIG = os.path.expanduser(
+        f"~/.config/artifact-sftp/profiles/{os.environ['ARTIFACT_SFTP_PROFILE']}/config"
+    )
 
 
 def require_mcp_call():

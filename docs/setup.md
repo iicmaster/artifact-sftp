@@ -275,6 +275,47 @@ Provision a v1 profile with `setup.sh --profile-version 2 ...` (or accept the
 v1 question in the setup wizard). `artifact_sftp_status` reports
 `profile version: v1 project namespace` for such profiles.
 
+### 2.2 Per-project configuration (optional)
+
+One machine can publish different projects to different destinations. The owner
+binds projects by hand; there is no wizard, and nothing in a repository can
+choose a destination.
+
+```text
+$HOME/.config/artifact-sftp/
+├── projects                  # <profile>=<absolute project dir>, one per line
+└── profiles/<profile>/       # real directory, mode 0700
+    └── config                # same format as the global config, mode 0600 or 0400
+```
+
+- Profile names use the slug grammar. Blank lines and `#` comments are allowed.
+  `projects` must be a regular file that only its owner can write.
+- A binding covers the directory and everything below it; the deepest binding
+  wins. A linked Git worktree elsewhere follows its main checkout. A linked
+  worktree of a submodule follows the superproject, not a binding on the
+  submodule directory itself; bind that worktree directly.
+  A worktree moved with plain `mv` no longer matches its main checkout's records
+  and counts as not listed, so it uses the global configuration: run
+  `git worktree repair` in it, or bind it directly.
+- `artifact_sftp_publish` refuses a source file whose own directory resolves to a
+  different profile than `project_path` (`config_profile_conflict`).
+- A bound project uses only its profile's config, `published.list`, and read
+  cache. `known_hosts` stays the shared global file unless the profile config
+  sets `KNOWN_HOSTS=<absolute path>`.
+- A project that is not listed, or a machine without `projects`, keeps using the
+  global configuration. A binding whose directory does not exist matches nothing,
+  so check for typos.
+- A malformed `projects` file, or a listed directory that cannot be checked
+  (permission denied, symlink loop), fails every operation except list for every
+  project, because that directory could be the current one. A bound profile whose
+  config is missing, symlinked, or has the wrong mode fails that project's
+  operations. All report `config_profile_invalid`; none falls back to the global
+  config.
+
+`artifact_sftp_status` takes no project: it reports on the directory the MCP
+server started in, and includes `config_profile` only when that directory is
+bound.
+
 ## 3. How the MCP host discovers and starts the server
 
 Discovery and readiness are separate gates. First install/register the plugin

@@ -42,6 +42,13 @@ fail() {
   exit "$code"
 }
 
+CACHE_ROOT="$HOME/.cache/artifact-sftp"
+if [ -n "${ARTIFACT_SFTP_PROFILE+set}" ]; then
+  [[ "$ARTIFACT_SFTP_PROFILE" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail 3 "invalid ARTIFACT_SFTP_PROFILE name"
+  CONFIG="$HOME/.config/artifact-sftp/profiles/$ARTIFACT_SFTP_PROFILE/config"
+  CACHE_ROOT="$CACHE_ROOT/profiles/$ARTIFACT_SFTP_PROFILE"
+fi
+
 _stat_perm() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 _stat_size() { stat -c '%s' "$1" 2>/dev/null || stat -f '%z' "$1"; }
 if command -v timeout >/dev/null 2>&1; then _timeout() { timeout "$@"; }
@@ -242,9 +249,9 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 # The cache directory encodes the driver so the MCP service can report
 # correct provenance (remote_sftp vs remote_s3) for cached read-backs.
 if [ "$STORAGE_DRIVER" = "s3" ]; then
-  CACHE_DIR="$HOME/.cache/artifact-sftp/remote-s3/$tool/$vis/$slug"
+  CACHE_DIR="$CACHE_ROOT/remote-s3/$tool/$vis/$slug"
 else
-  CACHE_DIR="$HOME/.cache/artifact-sftp/remote/$tool/$vis/$slug"
+  CACHE_DIR="$CACHE_ROOT/remote/$tool/$vis/$slug"
 fi
 CACHE_FILE="$CACHE_DIR/$target_file"
 mkdir -p "$CACHE_DIR"
