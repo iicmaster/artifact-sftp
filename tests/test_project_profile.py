@@ -384,7 +384,7 @@ class ScriptTests(ProfileCase):
         self.assertIn("only supports --status", result.stderr)
 
     def test_status_accepts_a_known_hosts_path_only_in_a_profile(self) -> None:
-        text = "STORAGE_DRIVER=s3\nKNOWN_HOSTS=/pinned/known_hosts\n"
+        text = "STORAGE_DRIVER=s3\nKNOWN_HOSTS=/pinned/known_hosts\n"  # pragma: allowlist secret
         self.write_config(None, text)
         self.write_config("alpha", text)
         invalid = "config: invalid or unsafe line"
