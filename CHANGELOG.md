@@ -47,6 +47,7 @@ All notable changes to this project are documented here.
 ## [Unreleased]
 
 - **Added: a remote, read-only MCP server (`artifact-sftp-remote`, ADR 0003).** Claude in the cloud can list and read current artifacts in R2 through a custom connector. It exposes only `artifact_remote_list` and `artifact_remote_read`, issues only S3 `GET`, and refuses every request without a Cloudflare Access assertion it can verify. Setup is in `docs/remote-mcp.md`. The local stdio server is unchanged. The sign-in on a live Cloudflare tenant is not yet verified.
+- **Fixed: S3 reads no longer accept a body cut short by the connection.** `s3_helper.py` compared nothing after a sized read, so an early close passed a truncated object as complete. It now fails when the body is shorter than `Content-Length`.
 
 ## [Unreleased]
 

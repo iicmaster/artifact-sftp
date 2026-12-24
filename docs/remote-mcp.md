@@ -102,10 +102,20 @@ list the latest artifacts.
 | Sign-in works, no tools appear | an AI bot rule on the zone, or the tunnel is not healthy |
 | Every call answers 401 after sign-in | wrong AUD tag or team domain in the server environment |
 | 421 | `ARTIFACT_REMOTE_PUBLIC_HOST` differs from the hostname, or the tunnel rewrites Host |
-| 503 `sign_in_keys_unavailable` | the server cannot reach the team domain over HTTPS |
+| 503 `sign_in_keys_unavailable` | the server cannot reach the team domain over HTTPS, or a token names a key it fetched for less than a minute ago (rotation, or a forged token): retry after a minute |
 | `storage_unavailable` | wrong endpoint, bucket, or key, or the key is not allowed on this bucket |
 
 ## Turn it off
 
-Disable the Access application or revoke the R2 token. Either one stops all reads at once
-and affects neither publishing nor the viewer site.
+Changes at Cloudflare stop new sign-ins, but not tokens already issued: the server accepts
+any correctly signed Access token until it expires (the application's session duration,
+24 hours by default). So:
+
+- **Stop now:** stop the container, or remove the public hostname from the tunnel. Nothing
+  reaches the server after that.
+- **Cut off storage:** revoke the R2 token. Every read and list fails at once, whatever
+  token the caller holds.
+- **Stop new sign-ins:** disable or delete the Access application. Sessions already open
+  keep working until their tokens expire, so pair it with one of the two above.
+
+None of these affects publishing or the viewer site.

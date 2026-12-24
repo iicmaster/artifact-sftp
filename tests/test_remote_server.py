@@ -7,6 +7,7 @@ generated here, and no real artifact, key, or Cloudflare endpoint is involved.
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import http.client
 import io
@@ -199,6 +200,84 @@ class ToolTests(unittest.TestCase):
         result = self.artifacts.read_artifact("proj/private/status/index.html", "html").output.result
         self.assertEqual(result["content"], PAGE)
 
+    def test_preformatted_text_keeps_its_indentation(self) -> None:
+        result = self.artifacts.read_artifact("proj/private/status").output.result
+        self.assertIn("line 1\n  line 2", result["content"])
+        page = b"<p>  a   b  </p><pre>\n    code\n\n\n\n  end</pre><p>c</p>"
+        with unittest.mock.patch.object(self.artifacts._reader, "read", return_value=page):
+            text = self.artifacts.read_artifact("proj/private/status").output.result["content"]
+        self.assertEqual(text, "a b\n\n    code\n\n\n\n  end\n\nc")
+        for page, expected in (
+            (b"<p>x</p><pre><code>\n  example</code></pre>", "x\n\n\n  example"),
+            (b"<pre>a\n</pre>", "a\n"),
+            (b"<pre>\n\n  b</pre>", "\n  b"),
+            (b"<pre><!--note-->\nexample</pre>", "\nexample"),
+            (b"<pre>\r\nexample\r\n  two</pre>", "example\n  two"),
+            (b"a<template><div>hidden</div><pre>x</pre></template>b", "ab"),
+        ):
+            with self.subTest(page=page), \
+                 unittest.mock.patch.object(self.artifacts._reader, "read", return_value=page):
+                self.assertEqual(self.artifacts.read_artifact("proj/private/status").output.result["content"], expected)
+
+    def test_list_keeps_only_the_newest_entries_while_scanning(self) -> None:
+        stored = [
+            remote.StoredObject(f"proj/private/p{n:05d}/index.html", n, f"2026-01-01T00:00:{n % 60:02d}.{n:06d}Z")
+            for n in range(5000)
+        ]
+        peak = {"size": 0}
+        real_push = remote.heapq.heappush
+
+        def counting_push(heap: list, entry: object) -> None:
+            real_push(heap, entry)
+            peak["size"] = max(peak["size"], len(heap))
+
+        def listing(prefix: str, *, on_object=None, **_: object) -> remote.Listing:
+            for item in stored:
+                on_object(item)
+            return remote.Listing([], [], True, 1)
+
+        with unittest.mock.patch.object(self.artifacts._reader, "list", listing), \
+             unittest.mock.patch.object(remote.heapq, "heappush", counting_push):
+            result = self.artifacts.list_artifacts("proj", "private", limit=3).output.result
+        newest = sorted(stored, key=lambda item: item.last_modified, reverse=True)[:3]
+        self.assertEqual([item["byte_length"] for item in result["artifacts"]], [item.size for item in newest])
+        self.assertEqual((result["total"], result["truncated"], peak["size"]), (5000, True, 3))
+
+    def test_streamed_listing_keeps_no_objects(self) -> None:
+        seen: list[remote.StoredObject] = []
+        listing = self.artifacts._reader.list("proj/private/", on_object=seen.append)
+        self.assertEqual((listing.objects, len(seen)), ([], 2))
+
+    def test_a_cursor_inside_a_character_is_refused(self) -> None:
+        inside = PAGE.encode().index(THAI.encode()) + 1
+        response = self.artifacts.read_artifact("proj/private/status", "html", cursor=inside)
+        self.assertEqual(response.output.error.code, "invalid_cursor")
+
+    def test_malformed_utf8_still_reads_to_the_end(self) -> None:
+        page = b"\x80\x80\x80\x80\x80abc\xe0\xb8" + THAI.encode()
+        expected = page.decode("utf-8", errors="replace")
+        with unittest.mock.patch.object(self.artifacts._reader, "read", return_value=page):
+            for size in (4, 5, 7):
+                cursor, chunks = 0, []
+                while cursor is not None:
+                    result = self.artifacts.read_artifact("proj/private/status", "html", size, cursor).output.result
+                    self.assertTrue(result["content"] or result["next_cursor"] is None)
+                    chunks.append(result["content"])
+                    cursor = result["next_cursor"]
+                self.assertEqual("".join(chunks), expected)
+            self.assertEqual(result["source_byte_length"], len(page))
+
+    def test_a_page_that_changed_between_chunks_is_reported(self) -> None:
+        first = self.artifacts.read_artifact("proj/private/status", "html", 16).output.result
+        same = self.artifacts.read_artifact("proj/private/status", "html", 16, first["next_cursor"], first["sha256"])
+        self.assertTrue(same.output.ok)
+        with unittest.mock.patch.object(self.artifacts._reader, "read", return_value=b"<p>new</p>"):
+            changed = self.artifacts.read_artifact("proj/private/status", "html", 16, first["next_cursor"], first["sha256"])
+        self.assertEqual(changed.output.error.code, "artifact_changed")
+        for bad in ("ABC", first["sha256"].upper(), 5):
+            response = self.artifacts.read_artifact("proj/private/status", sha256=bad)
+            self.assertEqual(response.output.error.code, "invalid_sha256")
+
     def test_chunks_never_split_a_thai_character(self) -> None:
         for size in (4, 5, 7):
             cursor, chunks = 0, []
@@ -288,6 +367,15 @@ class ConfigTests(unittest.TestCase):
             ("ARTIFACT_REMOTE_PUBLIC_HOST", f"https://{HOST}"),
             ("ARTIFACT_REMOTE_ACCESS_TEAM_DOMAIN", f"{TEAM}/evil"),
             ("ARTIFACT_REMOTE_BIND_PORT", "0"),
+            ("PUBLIC_BASE_URL", "https://reader@artifacts.example.com"),
+            ("PUBLIC_BASE_URL", "https://@artifacts.example.com"),
+            ("S3_ENDPOINT", "https://account.r2.cloudflarestorage.com:99999"),
+            ("S3_ENDPOINT", "https://account.r2.cloudflarestorage.com:port"),
+            ("S3_ENDPOINT", "https://:443"),
+            ("PUBLIC_BASE_URL", "https://bad host.example"),
+            ("PUBLIC_BASE_URL", "https://under_score.example"),
+            ("PUBLIC_BASE_URL", "https://artifacts.example.com?"),
+            ("S3_ENDPOINT", "https://account.r2.cloudflarestorage.com#"),
         ):
             with self.subTest(name=name), self.assertRaisesRegex(remote.ConfigError, name) as caught:
                 remote.RemoteConfig.from_env({**self.ENV, name: value})
@@ -330,6 +418,16 @@ class SignInKeyTests(unittest.TestCase):
             "html": io.BytesIO(b"<html>blocked</html>"),
             "not an object": io.BytesIO(b"[]"),
             "no keys": io.BytesIO(b'{"keys": []}'),
+            "null key": io.BytesIO(b'{"keys": [null]}'),
+            "keys not a list": io.BytesIO(b'{"keys": 5}'),
+            "numeric key id": io.BytesIO(json.dumps({"keys": [{**jwk, "kid": 123, "use": "sig"}]}).encode()),
+            "encryption keys only": io.BytesIO(
+                json.dumps({"keys": [{**jwk, "kid": "k1", "use": "enc"}]}).encode()
+            ),
+            "keys without an id": io.BytesIO(json.dumps({"keys": [{**jwk, "use": "sig"}]}).encode()),
+            "another algorithm": io.BytesIO(
+                json.dumps({"keys": [{**jwk, "kid": "k1", "use": "sig", "alg": "RS512"}]}).encode()
+            ),
             "binary": io.BytesIO(b"\xff\xfe\x00"),
             "cut short": self.Broken(http.client.IncompleteRead(b"")),
             "reset": self.Broken(ConnectionResetError()),
@@ -340,7 +438,130 @@ class SignInKeyTests(unittest.TestCase):
                     with self.assertRaises(jwt.PyJWKClientConnectionError):
                         verifier.verify(token)
                 with unittest.mock.patch("urllib.request.urlopen", return_value=io.BytesIO(good)):
+                    verifier._keys._last_failed = float("-inf")  # skip the retry pause; its own test covers it
                     self.assertEqual(verifier.verify(token)["aud"], [AUD])
+
+    def key_server(self) -> tuple[rsa.RSAPrivateKey, list[int]]:
+        key = rsa_key()
+        jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+        self.good = json.dumps({"keys": [{**jwk, "kid": "k1", "use": "sig", "alg": "RS256"}]}).encode()
+        self.reply = lambda: io.BytesIO(self.good)
+        fetches: list = []
+
+        def urlopen(*args: object, **kwargs: object) -> io.BytesIO:
+            fetches.append(1)
+            return self.reply()
+
+        self.enterContext(unittest.mock.patch("urllib.request.urlopen", urlopen))
+        self.clock = [1000.0]
+        self.enterContext(unittest.mock.patch.object(remote, "_clock", lambda: self.clock[0]))
+        return key, fetches
+
+    @staticmethod
+    def signed(key: rsa.RSAPrivateKey, kid: str) -> str:
+        now = int(time.time())
+        claims = {"iss": f"https://{TEAM}", "aud": [AUD], "iat": now, "exp": now + 300}
+        return jwt.encode(claims, key, "RS256", {"kid": kid})
+
+    def test_unknown_key_ids_force_at_most_one_fetch_per_interval(self) -> None:
+        key, fetches = self.key_server()
+        verifier = remote.AccessVerifier(TEAM, AUD)
+        verifier.verify(self.signed(key, "k1"))
+        self.assertEqual(len(fetches), 1)
+        with self.assertRaises(jwt.PyJWKClientError) as caught:
+            verifier.verify(self.signed(key, "forged-0"))  # spends the forced fetch, then a plain 401
+        self.assertNotIsInstance(caught.exception, jwt.PyJWKClientConnectionError)
+        for n in range(1, 20):  # cooling down: cannot check, so 503 (retry), and no fetch
+            with self.assertRaises(jwt.PyJWKClientConnectionError):
+                verifier.verify(self.signed(key, f"forged-{n}"))
+        self.assertEqual(len(fetches), 2)
+        verifier.verify(self.signed(key, "k1"))  # cached keys still work during the cooldown
+        self.clock[0] += remote.KEY_REFRESH_INTERVAL
+        with self.assertRaises(jwt.PyJWKClientError):
+            verifier.verify(self.signed(key, "rotated"))
+        self.assertEqual(len(fetches), 3)
+
+    def test_simultaneous_unknown_key_ids_share_one_fetch(self) -> None:
+        key, fetches = self.key_server()
+        verifier = remote.AccessVerifier(TEAM, AUD)
+        verifier.verify(self.signed(key, "k1"))
+        started, gate = threading.Event(), threading.Event()
+        slow = self.reply
+        self.reply = lambda: (started.set(), gate.wait(10), slow())[2]
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            futures = [pool.submit(verifier.verify, self.signed(key, f"x{n}")) for n in range(8)]
+            self.assertTrue(started.wait(10))  # one of them is now inside the fetch
+            # While that fetch is stuck, a token whose key is cached answers at once.
+            started = time.monotonic()
+            self.assertEqual(verifier.verify(self.signed(key, "k1"))["aud"], [AUD])
+            self.assertLess(time.monotonic() - started, 1)
+            gate.set()
+            outcomes = [type(future.exception(10)) for future in futures]
+        self.assertEqual(len(fetches), 2)
+        self.assertEqual(outcomes.count(jwt.PyJWKClientError), 1)
+        self.assertEqual(outcomes.count(jwt.PyJWKClientConnectionError), 7)
+
+    def test_an_expired_set_still_answers_while_a_fetch_is_under_way(self) -> None:
+        key, fetches = self.key_server()
+        verifier = remote.AccessVerifier(TEAM, AUD)
+        verifier.verify(self.signed(key, "k1"))
+        verifier._keys.jwk_set_cache.lifespan = 0  # the cached set is now expired
+        started, gate = threading.Event(), threading.Event()
+        slow = self.reply
+        self.reply = lambda: (started.set(), gate.wait(10), slow())[2]
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            fetching = pool.submit(verifier.verify, self.signed(key, "k1"))
+            self.assertTrue(started.wait(10))  # the worker is now inside the fetch
+            started = time.monotonic()
+            self.assertEqual(verifier.verify(self.signed(key, "k1"))["aud"], [AUD])
+            self.assertLess(time.monotonic() - started, 1)
+            with self.assertRaises(jwt.PyJWKClientConnectionError):
+                verifier.verify(self.signed(key, "unknown"))
+            # Past the grace period the old set no longer answers: a retired key is not kept alive.
+            with unittest.mock.patch.object(remote, "KEY_STALE_GRACE", -1.0), \
+                 self.assertRaises(jwt.PyJWKClientConnectionError):
+                verifier.verify(self.signed(key, "k1"))
+            gate.set()
+            self.assertEqual(fetching.result(10)["aud"], [AUD])
+        self.assertEqual(len(fetches), 2)
+
+    def test_a_slow_failed_fetch_still_pauses_retries(self) -> None:
+        key, fetches = self.key_server()
+        verifier = remote.AccessVerifier(TEAM, AUD)
+
+        def slow_failure() -> io.BytesIO:
+            self.clock[0] += 2 * remote.KEY_FETCH_RETRY_AFTER  # the failing fetch takes a while
+            raise urllib.error.URLError("timed out")
+
+        self.reply = slow_failure
+        with self.assertRaises(jwt.PyJWKClientConnectionError):
+            verifier.verify(self.signed(key, "k1"))
+        with self.assertRaises(jwt.PyJWKClientConnectionError):
+            verifier.verify(self.signed(key, "k1"))
+        self.assertEqual(len(fetches), 1)
+
+    def test_a_failed_fetch_is_not_retried_at_once_and_keeps_the_last_good_set(self) -> None:
+        key, fetches = self.key_server()
+        verifier = remote.AccessVerifier(TEAM, AUD)
+        verifier.verify(self.signed(key, "k1"))
+        self.reply = lambda: io.BytesIO(b"<html>blocked</html>")
+        with self.assertRaises(jwt.PyJWKClientConnectionError):
+            verifier.verify(self.signed(key, "rotated"))
+        self.assertEqual(verifier.verify(self.signed(key, "k1"))["aud"], [AUD])  # last good set kept
+        self.clock[0] += remote.KEY_REFRESH_INTERVAL
+        for _ in range(5):
+            with self.assertRaises(jwt.PyJWKClientConnectionError):
+                verifier.verify(self.signed(key, "rotated"))
+        self.assertEqual(len(fetches), 3)  # one more try after the interval, then backing off
+        self.clock[0] += remote.KEY_FETCH_RETRY_AFTER
+        self.reply = lambda: io.BytesIO(self.good)
+        with self.assertRaises(jwt.PyJWKClientError):
+            verifier.verify(self.signed(key, "rotated"))
+        self.assertEqual(len(fetches), 3)  # still inside the forced-refresh interval
+        self.clock[0] += remote.KEY_REFRESH_INTERVAL
+        with self.assertRaises(jwt.PyJWKClientError):
+            verifier.verify(self.signed(key, "rotated"))
+        self.assertEqual(len(fetches), 4)
 
 
 class HttpTests(unittest.TestCase):
@@ -352,6 +573,7 @@ class HttpTests(unittest.TestCase):
         jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(cls.key.public_key()))
         cls.jwks = {"keys": [{**jwk, "kid": "k1", "use": "sig", "alg": "RS256"}]}
         verifier = remote.AccessVerifier(TEAM, AUD)
+        cls.verifier = verifier
         assert verifier._keys.uri == f"https://{TEAM}/cdn-cgi/access/certs"
         verifier._keys.fetch_data = lambda: cls.fetch_keys()
         reader = cls.enterClassContext(fake_s3())
@@ -376,6 +598,10 @@ class HttpTests(unittest.TestCase):
     @classmethod
     def fetch_keys(cls) -> dict:
         return cls.jwks
+
+    def setUp(self) -> None:
+        # Each test starts with the key fetch allowances unspent, whatever ran before it.
+        self.verifier._keys._last_forced = self.verifier._keys._last_failed = float("-inf")
 
     def token(self, *, key: rsa.RSAPrivateKey | None = None, kid: str = "k1", **claims: object) -> str:
         now = int(time.time())
@@ -481,6 +707,8 @@ class HttpTests(unittest.TestCase):
         def down() -> dict:
             raise jwt.PyJWKClientConnectionError("down")
 
+        self.verifier._keys._last_forced = float("-inf")  # other tests may have spent the forced fetch
+        self.verifier._keys._last_failed = float("-inf")
         with unittest.mock.patch.object(type(self), "fetch_keys", down):
             status, _ = self.post("tools/list", token=self.token(kid="rotated"))
         self.assertEqual(status, 503)
