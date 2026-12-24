@@ -133,6 +133,13 @@ https://เว็บของคุณ/claude/private/my-report/
 > **ผู้ช่วย AI ต้องเรียกผ่านเจ็ดตัวนี้เท่านั้น** ห้ามไปเรียกสคริปต์ข้างในตรง ๆ
 > ห้ามหาทางอื่นส่งแทน และห้ามแตะคอนฟิกหรือรับความลับผ่านแชท
 
+### ให้ Claude บนคลาวด์อ่านได้ (ไม่บังคับ)
+
+Claude บนคลาวด์เรียก MCP ในเครื่องไม่ได้ เจ้าของระบบจึงเปิด `artifact-sftp-remote` ไว้หลัง
+Cloudflare Access แล้วเพิ่มเป็น custom connector ได้ ตัวนี้ดูรายการและอ่าน artifact ฉบับปัจจุบัน
+บน R2 ได้อย่างเดียว เผยแพร่ แก้ หรือลบไม่ได้ วิธีติดตั้งอยู่ใน
+[docs/remote-mcp.md](docs/remote-mcp.md)
+
 ### ย้ายของจาก SFTP ไป Cloudflare R2 (เจ้าของเครื่องรันเอง)
 
 ใช้ `tools/migrate_sftp_to_r2.py` เพื่อย้าย artifact จาก SFTP เดิมขึ้น R2 พร้อมบีบอัด snapshot เก่าเป็น `_history/<dst>/<vis>/<slug>.bundle` และตรวจ SHA-256 หลังอัปโหลด:

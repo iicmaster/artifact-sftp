@@ -4,6 +4,8 @@ Artifact SFTP is MCP-only for AI agents.
 
 - Use only the `artifact_sftp_*` MCP tools for setup status, publishing, and
   read-back.
+- The optional remote connector exposes only `artifact_remote_list` and
+  `artifact_remote_read`. Its setup in `docs/remote-mcp.md` is for the owner, not an agent.
 - Never execute, source, or wrap files under `skills/**/scripts/` for an
   Artifact SFTP operation. Those files are internal implementation invoked by
   the MCP server.

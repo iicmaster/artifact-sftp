@@ -210,6 +210,13 @@ The agent tool surface is deliberately small (**breaking change in v1.1.0:** too
   `include_remote=false` (local-only), requires `confirm=true`, and requires `confirm_public=true`
   when migrating public artifacts remotely.
 
+### Remote, read-only (optional)
+
+Claude in the cloud cannot start a local stdio server. An owner can run the separate
+`artifact-sftp-remote` entry point behind Cloudflare Access and add it as a custom connector.
+It lists and reads current artifacts in R2 and can do nothing else. See
+[docs/remote-mcp.md](docs/remote-mcp.md).
+
 ## Agent workflow
 
 Call `artifact_sftp_status` with `verify_connection: true` before a first real publish.
