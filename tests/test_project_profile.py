@@ -295,10 +295,18 @@ class WorktreeTests(ProfileCase):
         self.bind(*lines, f"gamma={nested}")
         self.assertEqual(self.resolve(nested / "app"), "gamma")
 
-    def test_moved_worktree_is_unbound_until_repaired(self) -> None:
+    def test_moved_worktree_is_refused_until_repaired(self) -> None:
         moved = self.base / "moved"
         self.worktree.rename(moved)
-        self.assertIsNone(self.resolve(moved))
+        runner = RecordingRunner()
+        for response in self.operations(moved, runner)[1:]:
+            self.assertTrue(response.is_error)
+            self.assertEqual(response.output.error.code, "config_profile_worktree_stale")
+        self.assertEqual(runner.kwargs, [])
+        self.bind(f"alpha={self.project}", f"beta={moved}")
+        self.write_config("beta")
+        self.assertEqual(self.resolve(moved), "beta")
+        self.bind(f"alpha={self.project}")
         self.git(moved, "worktree", "repair")
         self.assertEqual(self.resolve(moved), "alpha")
 
@@ -306,11 +314,11 @@ class WorktreeTests(ProfileCase):
         # The target is a real, live entry of the bound repository.
         genuine = self.worktree / ".git"
         (self.other / ".git").write_bytes(genuine.read_bytes())
-        self.assertIsNone(self.resolve(self.other))
+        self.assertEqual(self.resolve(self.other), "error:config_profile_worktree_stale")
         # A hard link is the same file, but the directory is still not the worktree.
         (self.other / ".git").unlink()
         os.link(genuine, self.other / ".git")
-        self.assertIsNone(self.resolve(self.other))
+        self.assertEqual(self.resolve(self.other), "error:config_profile_worktree_stale")
         (self.other / ".git").unlink()
         (self.other / ".git").write_text(f"gitdir: {self.project / '.git'}\n")
         self.assertIsNone(self.resolve(self.other))

@@ -1363,11 +1363,18 @@ class ArtifactSftpService:
             return keys
 
         bound = covering(project)
-        main = self._main_checkout(project)
+        main, linked = self._main_checkout(project)
         mapped = covering(main) if main is not None else []
         # A worktree nested in its main checkout may map to a deeper binding there.
         if mapped and (not bound or bound[0] in mapped):
-            bound = mapped
+            if linked:
+                bound = mapped
+            elif not bound or bound[0] != mapped[0]:
+                return self._error(
+                    operation, 3, "config_profile_worktree_stale",
+                    "This Git worktree no longer matches the records of a repository bound to a profile.",
+                    "Run `git worktree repair` in the worktree, or bind its directory directly (docs/setup.md).",
+                )
         if not bound:
             return None
         profile = bindings[bound[0]]
@@ -1385,12 +1392,14 @@ class ArtifactSftpService:
         return profile
 
     @staticmethod
-    def _main_checkout(project: Path) -> Path | None:
+    def _main_checkout(project: Path) -> tuple[Path | None, bool]:
         """Map a path inside a linked Git worktree to its main checkout.
 
-        A repository can write any ``.git`` pointer it likes, so the pointer
-        counts only when the main repository's own ``worktrees/<n>/gitdir``
-        names this worktree back.
+        A repository can write any ``.git`` pointer it likes, so the link is
+        confirmed only when the main repository's own ``worktrees/<n>/gitdir``
+        names this worktree back. An unconfirmed pointer (moved or pruned
+        worktree, or a copy) is returned with ``False`` and never selects a
+        profile.
         """
 
         for top in (project, *project.parents):
@@ -1401,21 +1410,25 @@ class ArtifactSftpService:
                 text = pointer.read_text(encoding="utf-8")
                 if not text.startswith("gitdir: "):
                     continue
-                admin = (top / text[len("gitdir: "):].rstrip("\r\n")).resolve(strict=True)
+                admin = (top / text[len("gitdir: "):].rstrip("\r\n")).resolve()
                 if admin.parent.name != "worktrees":
                     continue
-                back = admin / (admin / "gitdir").read_text(encoding="utf-8").rstrip("\r\n")
-                if back.name != ".git" or not os.path.samefile(back.parent, top):
-                    continue
                 common = admin.parent.parent
-                if common.name != ".git":
-                    return common
-                main = common.parent / project.relative_to(top)
-                # A symlink inside a forged main checkout could lead to a bound project.
-                return main if main.resolve() == main else common.parent
+                main = common
+                if common.name == ".git":
+                    main = common.parent / project.relative_to(top)
+                    # A symlink inside a forged main checkout could lead to a bound project.
+                    if main.resolve() != main:
+                        main = common.parent
+                try:
+                    back = admin / (admin / "gitdir").read_text(encoding="utf-8").rstrip("\r\n")
+                    linked = back.name == ".git" and os.path.samefile(back.parent, top)
+                except OSError:
+                    linked = False
+                return main, linked
             except (OSError, ValueError, RuntimeError):  # RuntimeError: symlink loop before Python 3.13
                 continue
-        return None
+        return None, False
 
     def _project(self, value: str, operation: str) -> Path | ServiceResponse:
         if not value:

@@ -295,7 +295,8 @@ $HOME/.config/artifact-sftp/
   worktree of a submodule follows the superproject, not a binding on the
   submodule directory itself; bind that worktree directly.
   A worktree moved with plain `mv` no longer matches its main checkout's records
-  and counts as not listed, so it uses the global configuration: run
+  (the same holds for a pruned or copied worktree of a bound repository), so
+  every operation except list is refused (`config_profile_worktree_stale`): run
   `git worktree repair` in it, or bind it directly.
 - `artifact_sftp_publish` refuses a source file whose own directory resolves to a
   different profile than `project_path` (`config_profile_conflict`).
