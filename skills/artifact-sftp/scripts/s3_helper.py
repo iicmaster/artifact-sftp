@@ -120,6 +120,10 @@ def _bounded_read(resp, max_bytes=MAX_BYTES):
         _fail(f"S3 response body could not be read: {e}")
     if len(data) > max_bytes:
         _fail(f"response exceeds {max_bytes} byte safety ceiling (streamed past the limit)")
+    # A sized read returns short data, without raising, when the connection
+    # closes early. A cut body must never pass as the whole object.
+    if length is not None and length.strip().isdigit() and len(data) != int(length):
+        _fail(f"S3 response body ended early ({len(data)} of {int(length)} bytes)")
     return data
 
 

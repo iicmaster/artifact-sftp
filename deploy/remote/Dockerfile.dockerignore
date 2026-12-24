@@ -1,0 +1,10 @@
+# Send the build only what the Dockerfile copies: no .git, .env, or local state.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!plugin.json
+!src
+!skills/artifact-sftp/scripts
+**/__pycache__

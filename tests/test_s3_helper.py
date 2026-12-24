@@ -271,6 +271,35 @@ class S3HelperTests(unittest.TestCase):
             s3_helper._bounded_read(ExplodingResponse())
         self.assertEqual(ctx.exception.code, 4)
 
+    def test_a_body_cut_short_by_the_connection_is_a_failure(self) -> None:
+        """A real socket that promises 100 bytes and closes after 10 must not
+        yield 10 bytes as the whole object: sized reads return short silently."""
+        import http.server
+        import threading
+
+        class CutShort(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b"0123456789")
+                self.wfile.flush()
+                self.close_connection = True
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CutShort)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        client = s3_helper.S3Client({**CONFIG, "S3_ENDPOINT": f"http://127.0.0.1:{server.server_port}"})
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            client.get_object("key.html")
+        self.assertEqual(ctx.exception.code, 4)
+        self.assertIn("ended early", stderr.getvalue())
+
     def test_unreadable_config_is_a_failure_not_an_absence(self) -> None:
         """A config file that cannot be read means "cannot verify".
 

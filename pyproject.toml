@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "artifact-sftp-mcp"
 version = "1.1.0"
-description = "MCP-only local stdio adapter for the Artifact SFTP plugin"
+description = "MCP-only local stdio adapter for the Artifact SFTP plugin, with an optional remote read-only server"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -13,10 +13,14 @@ authors = [{ name = "NGS" }]
 dependencies = [
   "mcp[cli]==2.0.0",
   "paramiko==5.0.0",
+  "pyjwt[crypto]==2.13.0",
+  "starlette==1.6.0",
+  "uvicorn==0.52.1",
 ]
 
 [project.scripts]
 artifact-sftp-mcp = "artifact_sftp_mcp.server:main"
+artifact-sftp-remote = "artifact_sftp_mcp.remote:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/artifact_sftp_mcp"]
