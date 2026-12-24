@@ -438,7 +438,7 @@ class EndToEndTests(ProfileCase):
                 f"S3_ENDPOINT=http://127.0.0.1:{server.server_port}\n"
                 f"S3_BUCKET={bucket}\n"
                 "S3_ACCESS_KEY_ID=fake-id\n"
-                "S3_SECRET_ACCESS_KEY=fake\n"
+                "S3_SECRET_ACCESS_KEY=fake\n"  # pragma: allowlist secret
                 "PUBLIC_BASE_URL=https://a.invalid\n"
                 f"DEFAULT_TOOL={'codex' if profile is None else 'claude'}\n",
             )
