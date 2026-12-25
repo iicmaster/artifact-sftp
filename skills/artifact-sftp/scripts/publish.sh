@@ -20,6 +20,8 @@
 #
 # Config lives ONLY in ~/.config/artifact-sftp/config (mode 0600). No env overrides —
 # a fixed path keeps injected instructions from redirecting uploads to another host.
+# One exception: for a project the owner bound in ~/.config/artifact-sftp/projects, the MCP
+# adapter sets ARTIFACT_SFTP_PROFILE and config is profiles/<name>/config in that directory.
 set -euo pipefail
 umask 077
 
@@ -47,6 +49,14 @@ MAX_BUNDLE_BYTES=$((10 * 1024 * 1024))
 
 err() { printf '%s\n' "$*" >&2; }
 die() { local code=$1; shift; err "ERROR: $*"; exit "$code"; }
+
+CACHE_ROOT="$HOME/.cache/artifact-sftp"
+if [ -n "${ARTIFACT_SFTP_PROFILE+set}" ]; then
+  [[ "$ARTIFACT_SFTP_PROFILE" =~ $SLUG_RE ]] || die 3 "invalid ARTIFACT_SFTP_PROFILE name"
+  CONFIG="$HOME/.config/artifact-sftp/profiles/$ARTIFACT_SFTP_PROFILE/config"
+  MANIFEST="$HOME/.config/artifact-sftp/profiles/$ARTIFACT_SFTP_PROFILE/published.list"
+  CACHE_ROOT="$CACHE_ROOT/profiles/$ARTIFACT_SFTP_PROFILE"
+fi
 
 # ---------- portable primitives (linux/GNU + mac/BSD + git-bash/WSL) ----------
 _stat_perm() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
@@ -942,8 +952,8 @@ fi
 # bytes are downloaded to compare, so an empty/forged file or a stale copy never matches and a
 # newer remote version is never overwritten silently. For a public artifact the live bytes are not
 # secret, so a match proves the copy is current, not that it came from this user's read.
-READ_CACHE_INDEX="$HOME/.cache/artifact-sftp/remote/$NS/$VIS/$SLUG/index.html"
-S3_READ_CACHE_INDEX="$HOME/.cache/artifact-sftp/remote-s3/$NS/$VIS/$SLUG/index.html"
+READ_CACHE_INDEX="$CACHE_ROOT/remote/$NS/$VIS/$SLUG/index.html"
+S3_READ_CACHE_INDEX="$CACHE_ROOT/remote-s3/$NS/$VIS/$SLUG/index.html"
 live_index_custody() { # 0: a local copy equals the live index.html, 1: none does, 2: download failed
   local copy dl
   LIVE_INDEX=$(mktemp)

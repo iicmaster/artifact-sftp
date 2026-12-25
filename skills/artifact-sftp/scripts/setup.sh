@@ -45,6 +45,14 @@ KNOWN="$CFG_DIR/known_hosts"
 
 err() { printf '%s\n' "$*" >&2; }
 die() { err "ERROR: $*"; exit 2; }
+
+# known_hosts stays the shared one unless the profile config names its own.
+if [ -n "${ARTIFACT_SFTP_PROFILE+set}" ]; then
+  [[ "$ARTIFACT_SFTP_PROFILE" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "invalid ARTIFACT_SFTP_PROFILE name"
+  [ "$#" -eq 1 ] && [ "${1:-}" = --status ] || die "a per-project profile only supports --status"
+  CFG_DIR="$CFG_DIR/profiles/$ARTIFACT_SFTP_PROFILE"
+  CONFIG="$CFG_DIR/config"
+fi
 _stat_perm() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 _config_count() { awk -F= -v key="$1" '$1 == key { count++ } END { print count + 0 }' "$CONFIG"; }
 _config_value() { sed -n "s/^$1=//p" "$CONFIG" | tail -n 1; }
@@ -90,6 +98,11 @@ _config_shape_valid() {
         ;;
       STORAGE_DRIVER|SFTP_HOST|SFTP_USER|SFTP_PORT|REMOTE_DIR|PUBLIC_BASE_URL|DEFAULT_TOOL|SSH_KEY|OP_KEY_REF|CF_ACCESS_CLIENT_ID|CF_ACCESS_CLIENT_SECRET|DEFAULT_LANG|DEFAULT_TIMEZONE|S3_ENDPOINT|S3_BUCKET|S3_ACCESS_KEY_ID|S3_REGION|PROFILE_VERSION)
         _shell_safe "$value" || return 1
+        ;;
+      KNOWN_HOSTS)
+        [ -n "${ARTIFACT_SFTP_PROFILE:-}" ] && _shell_safe "$value" || return 1
+        case "$value" in /*) ;; *) return 1 ;; esac
+        KNOWN=$value
         ;;
       *) return 1 ;;
     esac

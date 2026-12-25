@@ -87,6 +87,14 @@ def _fail(message, code=EXIT_FAILED):
     raise SystemExit(code)
 
 
+if "ARTIFACT_SFTP_PROFILE" in os.environ:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", os.environ["ARTIFACT_SFTP_PROFILE"]):
+        _fail("invalid ARTIFACT_SFTP_PROFILE name")
+    CONFIG = os.path.expanduser(
+        f"~/.config/artifact-sftp/profiles/{os.environ['ARTIFACT_SFTP_PROFILE']}/config"
+    )
+
+
 def _remote_enoent(e):
     """True only for a REMOTE 'no such file' answer.
 

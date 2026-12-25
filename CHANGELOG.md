@@ -1,5 +1,9 @@
 # Changelog
  
+## [Unreleased]
+
+- **Added — per-project configuration profiles:** an owner can bind a project directory to its own config, `published.list`, and read cache through `~/.config/artifact-sftp/projects`; unbound projects behave exactly as before, and a broken binding is an error rather than a fallback (`docs/setup.md` §2.2).
+
 ## [1.1.0] - 2026-12-23
 
 - **BREAKING CHANGE — MCP tool rename (`c3ec076`):** Renamed tools from dotted `artifact_sftp.*` to underscore `artifact_sftp_*` across the MCP server, skills, references, docs, and tests. Update any direct caller referencing old dotted names; `tests/test_agent_plugins.py` now guards against retired dotted tool names across `skills/*/references/*.md`.

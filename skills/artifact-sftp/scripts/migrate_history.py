@@ -104,6 +104,14 @@ def _fail(code_str: str, message: str, exit_code: int) -> None:
     _emit({"ok": False, "error": {"code": code_str, "message": message}}, exit_code)
 
 
+if "ARTIFACT_SFTP_PROFILE" in os.environ:
+    if not SLUG_RE.fullmatch(os.environ["ARTIFACT_SFTP_PROFILE"]):
+        _fail("config_or_auth_failed", "invalid ARTIFACT_SFTP_PROFILE name", EXIT_CONFIG)
+    CONFIG_PATH = Path(os.path.expanduser(
+        f"~/.config/artifact-sftp/profiles/{os.environ['ARTIFACT_SFTP_PROFILE']}/config"
+    ))
+
+
 def require_mcp_call() -> None:
     if os.environ.get("ARTIFACT_SFTP_MCP_CALL") != "1":
         print(
@@ -123,7 +131,7 @@ def _helper_env() -> dict[str, str]:
         "PATH": os.environ.get("PATH", os.defpath),
         "ARTIFACT_SFTP_MCP_CALL": "1",
     }
-    for k in ("TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SystemRoot", "SYSTEMROOT", "WINDIR"):
+    for k in ("ARTIFACT_SFTP_PROFILE", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SystemRoot", "SYSTEMROOT", "WINDIR"):
         if k in os.environ:
             env[k] = os.environ[k]
     return env

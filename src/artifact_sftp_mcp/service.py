@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -194,7 +195,9 @@ class SubprocessRunner:
             return None
         return sys.executable
 
-    def run(self, args: Sequence[str], *, cwd: Path, timeout: float) -> CommandResult:
+    def run(
+        self, args: Sequence[str], *, cwd: Path, timeout: float, profile: str | None = None
+    ) -> CommandResult:
         argv = tuple(str(arg) for arg in args)
         environment = {
             key: value for key, value in os.environ.items() if key in self._ENV_KEYS
@@ -208,6 +211,8 @@ class SubprocessRunner:
         # The bundled scripts are implementation details, not an agent-facing
         # command surface. This marker is deliberately set only by the adapter.
         environment["ARTIFACT_SFTP_MCP_CALL"] = "1"
+        if profile is not None:
+            environment["ARTIFACT_SFTP_PROFILE"] = profile
         try:
             completed = subprocess.run(
                 argv,
@@ -281,7 +286,12 @@ class ArtifactSftpService:
         script = self._script("skills/artifact-sftp/scripts/setup.sh")
         if isinstance(script, ServiceResponse):
             return script
-        command = self.runner.run(("bash", str(script), "--status"), cwd=self.start_cwd, timeout=20)
+        config_profile = self._config_profile(self.start_cwd, "setup_status")
+        if isinstance(config_profile, ServiceResponse):
+            return config_profile
+        command = self._run_script(
+            ("bash", str(script), "--status"), cwd=self.start_cwd, timeout=20, profile=config_profile
+        )
         if command.timed_out or command.spawn_error:
             return self._server_failure("setup_status", command)
         if command.returncode not in (0, 3):
@@ -307,7 +317,7 @@ class ArtifactSftpService:
             "operation": "authenticated_storage_preflight",
         }
         if verify_connection and local_ready:
-            connection_probe = self._verify_connection(default_tool)
+            connection_probe = self._verify_connection(default_tool, config_profile)
             if connection_probe["status"] != "verified":
                 prerequisites["connection"]["ready"] = False
                 prerequisites["connection"]["status"] = str(connection_probe["status"])
@@ -345,6 +355,8 @@ class ArtifactSftpService:
                 "s3_r2_driver",
             ],
         }
+        if config_profile is not None:
+            result["config_profile"] = config_profile
         return ServiceResponse(
             ToolOutput(ok=True, operation="setup_status", exit_code=command.returncode, result=result)
         )
@@ -462,6 +474,19 @@ class ArtifactSftpService:
         script = self._script("skills/artifact-sftp/scripts/publish.sh")
         if isinstance(script, ServiceResponse):
             return script
+        config_profile = self._config_profile(project, "publish")
+        if isinstance(config_profile, ServiceResponse):
+            return config_profile
+        # A parent project_path must not choose the store for a deeper binding's file.
+        source_profile = self._config_profile(source.parent, "publish")
+        if isinstance(source_profile, ServiceResponse):
+            return source_profile
+        if source_profile != config_profile:
+            return self._error(
+                "publish", 2, "config_profile_conflict",
+                "The source file belongs to a different configuration profile than project_path.",
+                "Pass the project directory that owns the source file as project_path.",
+            )
         argv = ["bash", str(script), "--slug", slug, "--tool", tool]
         namespace = project_id or tool
         if project_id is not None:
@@ -471,7 +496,7 @@ class ArtifactSftpService:
         if dry_run:
             argv.append("--dry-run")
         argv.append(str(source))
-        command = self.runner.run(argv, cwd=project, timeout=120)
+        command = self._run_script(argv, cwd=project, timeout=120, profile=config_profile)
         if command.timed_out or command.spawn_error:
             return self._server_failure("publish", command)
         if command.returncode != 0:
@@ -644,6 +669,9 @@ class ArtifactSftpService:
         script = self._script("skills/artifact-sftp/scripts/publish.sh")
         if isinstance(script, ServiceResponse):
             return script
+        config_profile = self._config_profile(project, "unpublish")
+        if isinstance(config_profile, ServiceResponse):
+            return config_profile
         argv = ["bash", str(script), "--delete", slug, "--tool", tool]
         if project_id is not None:
             argv.extend(["--project", project_id])
@@ -651,7 +679,7 @@ class ArtifactSftpService:
             argv.append("--public")
         if dry_run:
             argv.append("--dry-run")
-        command = self.runner.run(argv, cwd=project, timeout=120)
+        command = self._run_script(argv, cwd=project, timeout=120, profile=config_profile)
         if command.timed_out or command.spawn_error:
             return self._server_failure("unpublish", command)
         if command.returncode != 0:
@@ -1010,6 +1038,9 @@ class ArtifactSftpService:
         script = self._script("skills/artifact-sftp/scripts/migrate_history.py")
         if isinstance(script, ServiceResponse):
             return script
+        config_profile = self._config_profile(project_dir, "migrate")
+        if isinstance(config_profile, ServiceResponse):
+            return config_profile
         argv = [sys.executable, str(script), "--project-path", str(project_dir)]
         if slug is not None:
             argv.extend(["--slug", slug])
@@ -1026,7 +1057,7 @@ class ArtifactSftpService:
         if confirm_public:
             argv.append("--confirm-public")
 
-        command = self.runner.run(argv, cwd=project_dir, timeout=300)
+        command = self._run_script(argv, cwd=project_dir, timeout=300, profile=config_profile)
         if command.timed_out or command.spawn_error:
             return self._server_failure("migrate", command)
 
@@ -1151,10 +1182,14 @@ class ArtifactSftpService:
         script = self._script("skills/artifact-sftp-read/scripts/read-artifact.sh")
         if isinstance(script, ServiceResponse):
             return script
-        command = self.runner.run(
+        config_profile = self._config_profile(project, "read")
+        if isinstance(config_profile, ServiceResponse):
+            return config_profile
+        command = self._run_script(
             ("bash", str(script), "--project", str(project), reference),
             cwd=project,
             timeout=20,
+            profile=config_profile,
         )
         if command.timed_out or command.spawn_error:
             return self._server_failure("read", command)
@@ -1176,7 +1211,7 @@ class ArtifactSftpService:
                 "Resolver succeeded without exactly one absolute local archive path.",
                 "Do not fetch the viewer URL; inspect the local resolver contract.",
             )
-        details = self._archive_details(paths[0], project, "read")
+        details = self._archive_details(paths[0], project, "read", config_profile)
         if isinstance(details, ServiceResponse):
             return details
         try:
@@ -1254,6 +1289,168 @@ class ArtifactSftpService:
             )
         return path
 
+    def _run_script(
+        self, args: Sequence[str], *, cwd: Path, timeout: float, profile: str | None
+    ) -> CommandResult:
+        if profile is None:
+            return self.runner.run(args, cwd=cwd, timeout=timeout)
+        return self.runner.run(args, cwd=cwd, timeout=timeout, profile=profile)
+
+    def _config_profile(self, project: Path, operation: str) -> str | None | ServiceResponse:
+        """Resolve the owner's optional per-project configuration profile.
+
+        ``~/.config/artifact-sftp/projects`` holds ``<profile>=<absolute dir>``
+        lines.  ``None`` means unbound: the global configuration applies.  Any
+        defect is an error, never a fallback to the global destination.
+        """
+
+        def broken(message: str) -> ServiceResponse:
+            return self._error(
+                operation, 3, "config_profile_invalid", message,
+                "Stop; the MCP owner must repair the per-project binding out of band (docs/setup.md).",
+            )
+
+        # Directory identity is the resolved one: a symlinked spelling of a
+        # bound project (or a subdirectory of one) must not read as unbound.
+        project = project.resolve()
+        root = Path.home() / ".config/artifact-sftp"
+        try:
+            info = (root / "projects").lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:
+            return broken("The project binding file could not be checked.")
+        # Windows reports synthetic mode bits, so only its file type is checked.
+        if not stat.S_ISREG(info.st_mode) or (os.name != "nt" and info.st_mode & 0o022):
+            return broken("The project binding file must be a regular file writable only by its owner.")
+        try:
+            lines = (root / "projects").read_text(encoding="utf-8-sig").split("\n")
+        except (OSError, UnicodeDecodeError):
+            return broken("The project binding file is unreadable.")
+
+        # Directory identity, not path text: a differently cased spelling on a
+        # case-insensitive filesystem must not slip past its binding.
+        bindings: dict[tuple[int, int], str] = {}
+        for number, line in enumerate(lines, 1):
+            line = line.rstrip("\r")
+            if not line.strip() or line.startswith("#"):
+                continue
+            name, _, directory = line.partition("=")
+            if (
+                not SLUG_RE.fullmatch(name)
+                or directory != directory.strip()
+                or "\0" in directory
+                or not Path(directory).is_absolute()
+            ):
+                return broken(f"Project binding line {number} is not <profile>=<absolute project dir>.")
+            try:
+                found = os.stat(directory)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                # It may be the current project under another path, so never skip it.
+                return broken(f"The directory on project binding line {number} could not be checked.")
+            if not stat.S_ISDIR(found.st_mode):
+                return broken(f"Project binding line {number} does not name a directory.")
+            if bindings.setdefault((found.st_dev, found.st_ino), name) != name:
+                return broken(f"Project binding line {number} binds a directory to a second profile.")
+
+        def covering(directory: Path) -> list[tuple[int, int]] | None:
+            """Bound directories at or above this one, deepest first.
+
+            An ancestor that exists but cannot be checked (permission denied,
+            symlink loop) may be the bound one: fail closed, never skip it.
+            """
+
+            keys = []
+            for candidate in (directory, *directory.parents):
+                try:
+                    found = os.stat(candidate)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError:
+                    return None
+                if (found.st_dev, found.st_ino) in bindings:
+                    keys.append((found.st_dev, found.st_ino))
+            return keys
+
+        bound = covering(project)
+        if bound is None:
+            return broken("A directory above this project could not be checked.")
+        main, linked = self._main_checkout(project)
+        mapped = covering(main) if main is not None else []
+        if mapped is None:
+            return broken("A directory above this project's main checkout could not be checked.")
+        # A worktree nested in its main checkout may map to a deeper binding there.
+        if mapped and (not bound or bound[0] in mapped):
+            if linked:
+                bound = mapped
+            elif not bound or bound[0] != mapped[0]:
+                return self._error(
+                    operation, 3, "config_profile_worktree_stale",
+                    "This Git worktree no longer matches the records of a repository bound to a profile.",
+                    "Run `git worktree repair` in the worktree, or bind its directory directly (docs/setup.md).",
+                )
+        if not bound:
+            return None
+        profile = bindings[bound[0]]
+
+        config = root / "profiles" / profile / "config"
+        try:
+            dir_unsafe = any(path.is_symlink() for path in config.parents[:2])
+            info = config.lstat()
+            directory = config.parent.lstat()
+        except OSError:
+            return broken(f"Profile {profile} is bound to this project but its config is missing or unreadable.")
+        if dir_unsafe or not stat.S_ISDIR(directory.st_mode):
+            return broken(f"Profile {profile} directory must be a real directory, not reached through a symlink.")
+        if os.name != "nt" and stat.S_IMODE(directory.st_mode) != 0o700:
+            return broken(f"Profile {profile} directory must be mode 0700.")
+        if config.is_symlink() or not stat.S_ISREG(info.st_mode):
+            return broken(f"Profile {profile} config must be a regular file, not reached through a symlink.")
+        if os.name != "nt" and stat.S_IMODE(info.st_mode) not in (0o600, 0o400):
+            return broken(f"Profile {profile} config must be mode 0600 or 0400.")
+        return profile
+
+    @staticmethod
+    def _main_checkout(project: Path) -> tuple[Path | None, bool]:
+        """Map a path inside a linked Git worktree to its main checkout.
+
+        A repository can write any ``.git`` pointer it likes, so the link is
+        confirmed only when the main repository's own ``worktrees/<n>/gitdir``
+        names this worktree back. An unconfirmed pointer (moved or pruned
+        worktree, or a copy) is returned with ``False`` and never selects a
+        profile.
+        """
+
+        for top in (project, *project.parents):
+            pointer = top / ".git"
+            try:
+                if pointer.is_symlink() or not pointer.is_file():
+                    continue
+                text = pointer.read_text(encoding="utf-8")
+                if not text.startswith("gitdir: "):
+                    continue
+                admin = (top / text[len("gitdir: "):].rstrip("\r\n")).resolve()
+                if admin.parent.name != "worktrees":
+                    continue
+                common = admin.parent.parent
+                main = common
+                if common.name == ".git":
+                    main = common.parent / project.relative_to(top)
+                    # A symlink inside a forged main checkout could lead to a bound project.
+                    if main.resolve() != main:
+                        main = common.parent
+                try:
+                    back = admin / (admin / "gitdir").read_text(encoding="utf-8").rstrip("\r\n")
+                    linked = back.name == ".git" and os.path.samefile(back.parent, top)
+                except (OSError, ValueError):  # ValueError: UnicodeDecodeError, NUL byte
+                    linked = False
+                return main, linked
+            except (OSError, ValueError, RuntimeError):  # RuntimeError: symlink loop before Python 3.13
+                continue
+        return None, False
+
     def _project(self, value: str, operation: str) -> Path | ServiceResponse:
         if not value:
             return self._error(
@@ -1297,7 +1494,9 @@ class ArtifactSftpService:
             )
         return source
 
-    def _archive_details(self, value: str, project: Path, operation: str) -> dict[str, object] | ServiceResponse:
+    def _archive_details(
+        self, value: str, project: Path, operation: str, config_profile: str | None = None
+    ) -> dict[str, object] | ServiceResponse:
         candidate = Path(value)
         if not candidate.is_absolute() or candidate.is_symlink() or not candidate.is_file():
             return self._error(
@@ -1336,13 +1535,16 @@ class ArtifactSftpService:
         if relative is None and operation == "read":
             # The cache directory encodes the driver, so provenance reflects
             # which transport actually delivered the bytes.
+            cache_base = Path.home() / ".cache/artifact-sftp"
+            if config_profile is not None:
+                cache_base = cache_base / "profiles" / config_profile
             for cache_name, cache_source in (
                 ("remote", "remote_sftp"),
                 ("remote-s3", "remote_s3"),
             ):
                 try:
                     resolved = candidate.resolve(strict=True)
-                    cache_root = (Path.home() / ".cache/artifact-sftp" / cache_name).resolve(strict=True)
+                    cache_root = (cache_base / cache_name).resolve(strict=True)
                     relative = resolved.relative_to(cache_root)
                     source = cache_source
                     network_accessed = True
@@ -1625,7 +1827,9 @@ class ArtifactSftpService:
             is_error=True,
         )
 
-    def _verify_connection(self, default_tool: str | None) -> dict[str, object]:
+    def _verify_connection(
+        self, default_tool: str | None, config_profile: str | None = None
+    ) -> dict[str, object]:
         """Run a bounded, no-write authenticated SFTP preflight.
 
         The publisher owns authentication, host-key verification, and transport
@@ -1662,10 +1866,11 @@ class ArtifactSftpService:
             )
             return probe
 
-        command = self.runner.run(
+        command = self._run_script(
             ("bash", str(script), "--ping", "--tool", default_tool),
             cwd=self.start_cwd,
             timeout=100,
+            profile=config_profile,
         )
         probe["attempted"] = True
         if command.timed_out:
