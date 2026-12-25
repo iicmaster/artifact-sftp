@@ -1,8 +1,11 @@
 # Changelog
  
-## [Unreleased]
+## [1.2.0] - 2026-12-25
 
+- **Added: a remote, read-only MCP server (`artifact-sftp-remote`, ADR 0003).** Claude in the cloud can list and read current artifacts in R2 through a custom connector. It exposes only `artifact_remote_list` and `artifact_remote_read`, issues only S3 `GET`, and refuses every request without a Cloudflare Access assertion it can verify. Setup is in `docs/remote-mcp.md`. The local stdio server is unchanged. The sign-in on a live Cloudflare tenant is not yet verified.
 - **Added — per-project configuration profiles:** an owner can bind a project directory to its own config, `published.list`, and read cache through `~/.config/artifact-sftp/projects`; unbound projects behave exactly as before, and a broken binding is an error rather than a fallback (`docs/setup.md` §2.2).
+- **Fixed: S3 reads no longer accept a body cut short by the connection.** `s3_helper.py` compared nothing after a sized read, so an early close passed a truncated object as complete. It now fails when the body is shorter than `Content-Length`.
+- **Provisioned (owner-side): the trailing-slash Transform Rule for `r2-artifacts.ngs.bz` is live.** Request path `/{project}/{visibility}/{slug}/` is rewritten to append `index.html`, so artifact URLs render on the R2 custom domain. Anonymous requests are still challenged by Cloudflare Access (`302` to the Access login) — the rule runs only for authenticated viewers. This was the final item flagged by the three-vendor audit of the v1 onboarding.
 
 ## [1.1.0] - 2026-12-23
 
@@ -48,14 +51,6 @@ Full suite: 165 passed.
 
 All notable changes to this project are documented here.
  
-## [Unreleased]
-
-- **Added: a remote, read-only MCP server (`artifact-sftp-remote`, ADR 0003).** Claude in the cloud can list and read current artifacts in R2 through a custom connector. It exposes only `artifact_remote_list` and `artifact_remote_read`, issues only S3 `GET`, and refuses every request without a Cloudflare Access assertion it can verify. Setup is in `docs/remote-mcp.md`. The local stdio server is unchanged. The sign-in on a live Cloudflare tenant is not yet verified.
-- **Fixed: S3 reads no longer accept a body cut short by the connection.** `s3_helper.py` compared nothing after a sized read, so an early close passed a truncated object as complete. It now fails when the body is shorter than `Content-Length`.
-
-## [Unreleased]
-
-- **Provisioned (owner-side): the trailing-slash Transform Rule for `r2-artifacts.ngs.bz` is live.** Request path `/{project}/{visibility}/{slug}/` is rewritten to append `index.html`, so artifact URLs render on the R2 custom domain. Anonymous requests are still challenged by Cloudflare Access (`302` to the Access login) — the rule runs only for authenticated viewers. This was the final item flagged by the three-vendor audit of the v1 onboarding.
 ## [1.0.2] - 2026-10-30
 
 - **Added: the artifact-audit "Third-Party Active Content on a Shared Origin" blocker (v1.0 spec §6, same-origin trust ruling).** All artifacts on one custom domain share a single browser trust domain, so external `<script>/<iframe>/<object>/<embed>` sources (absolute `http(s)://` or protocol-relative `//host` URLs that are not the deployment's own `PUBLIC_BASE_URL`) are untrusted third-party HTML and now **HALT PUBLISH** under Dimension 5. Inline scripts and same-document relative URLs remain allowed. The exact detection pattern is pinned by a new regression suite (`tests/test_audit_third_party_html.py`: 14 cases — positives for every external form including protocol-relative/uppercase/multiline, negatives for inline scripts, relative paths, plain links/images, plus a drift lock asserting SKILL.md publishes this exact pattern).
