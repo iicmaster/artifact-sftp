@@ -120,6 +120,15 @@ class ResolutionTests(ProfileCase):
         self.bind(f"alpha={link}")
         self.assertEqual(self.resolve(self.project), "alpha")
 
+    def test_a_symlinked_spelling_of_a_bound_subdirectory_stays_bound(self) -> None:
+        inner = self.project / "apps/inner"
+        inner.mkdir(parents=True)
+        link = self.base / "shortcut"
+        link.symlink_to(inner)
+        self.write_config("alpha")
+        self.bind(f"alpha={self.project}")
+        self.assertEqual(self.resolve(link), "alpha")
+
     def test_every_operation_passes_the_profile_only_when_bound(self) -> None:
         self.write_config("alpha")
         self.bind(f"alpha={self.project}")
@@ -207,6 +216,33 @@ class ResolutionTests(ProfileCase):
             (self.config_root / "projects").unlink()
             (self.config_root / "projects").symlink_to(self.base / "nowhere")
             self.assertEqual(self.resolve(self.project), broken)
+
+    def test_profile_directory_must_be_private(self) -> None:
+        self.write_config("alpha")
+        self.bind(f"alpha={self.project}")
+        directory = self.config_root / "profiles/alpha"
+        directory.chmod(0o755)
+        self.addCleanup(directory.chmod, 0o700)
+        self.assertEqual(self.resolve(self.project), "error:config_profile_invalid")
+
+    def test_a_binding_must_name_a_directory(self) -> None:
+        self.write_config("alpha")
+        afile = self.base / "notadir"
+        afile.write_text("x", encoding="utf-8")
+        self.bind(f"alpha={self.project}", f"beta={afile}")
+        self.assertEqual(self.resolve(self.project), "error:config_profile_invalid")
+
+    def test_an_unreadable_ancestor_fails_closed(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory modes")
+        locked = self.project / "locked"
+        inner = locked / "inner"
+        inner.mkdir(parents=True)
+        self.write_config("alpha")
+        self.bind(f"alpha={self.project}")
+        locked.chmod(0o000)
+        self.addCleanup(locked.chmod, 0o700)
+        self.assertEqual(self.resolve(inner), "error:config_profile_invalid")
 
     def test_an_uncheckable_directory_fails_closed_for_every_project(self) -> None:
         loop = self.base / "loop"
@@ -299,7 +335,7 @@ class WorktreeTests(ProfileCase):
         moved = self.base / "moved"
         self.worktree.rename(moved)
         runner = RecordingRunner()
-        for response in self.operations(moved, runner)[1:]:
+        for response in self.operations(moved, runner):
             self.assertTrue(response.is_error)
             self.assertEqual(response.output.error.code, "config_profile_worktree_stale")
         self.assertEqual(runner.kwargs, [])
@@ -309,6 +345,11 @@ class WorktreeTests(ProfileCase):
         self.bind(f"alpha={self.project}")
         self.git(moved, "worktree", "repair")
         self.assertEqual(self.resolve(moved), "alpha")
+
+    def test_unreadable_worktree_record_fails_closed(self) -> None:
+        admin = self.project / ".git/worktrees/elsewhere"
+        (admin / "gitdir").write_bytes(b"\xff\xfe")
+        self.assertEqual(self.resolve(self.worktree), "error:config_profile_worktree_stale")
 
     def test_forged_pointer_does_not_bind(self) -> None:
         # The target is a real, live entry of the bound repository.
@@ -377,6 +418,21 @@ class ScriptTests(ProfileCase):
         for profile, expected in ((None, "config"), ("alpha", "profiles/alpha/config")):
             result = self.run_script(sys.executable, "-B", "-c", code, profile=profile)
             self.assertEqual(result.stdout.splitlines(), [str(self.config_root / expected)] * 3, result.stderr)
+
+    def test_known_hosts_path_must_be_absolute(self) -> None:
+        text = "STORAGE_DRIVER=s3\nKNOWN_HOSTS=pinned/known_hosts\n"  # pragma: allowlist secret
+        self.write_config(None, text)
+        self.write_config("alpha", text)
+        invalid = "config: invalid or unsafe line"
+        self.assertIn(invalid, self.run_script("bash", SCRIPTS / "setup.sh", "--status").stdout)
+        bound = self.run_script("bash", SCRIPTS / "setup.sh", "--status", profile="alpha")
+        self.assertIn(invalid, bound.stdout)
+
+    def test_setup_under_a_profile_takes_only_status(self) -> None:
+        self.write_config("alpha")
+        result = self.run_script("bash", SCRIPTS / "setup.sh", "--status", "--driver", "s3", profile="alpha")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("only supports --status", result.stderr)
 
     def test_setup_under_a_profile_never_writes(self) -> None:
         result = self.run_script("bash", SCRIPTS / "setup.sh", "--driver", "s3", profile="alpha")

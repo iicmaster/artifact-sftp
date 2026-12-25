@@ -49,7 +49,7 @@ die() { err "ERROR: $*"; exit 2; }
 # known_hosts stays the shared one unless the profile config names its own.
 if [ -n "${ARTIFACT_SFTP_PROFILE+set}" ]; then
   [[ "$ARTIFACT_SFTP_PROFILE" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "invalid ARTIFACT_SFTP_PROFILE name"
-  [ "${1:-}" = --status ] || die "a per-project profile only supports --status"
+  [ "$#" -eq 1 ] && [ "${1:-}" = --status ] || die "a per-project profile only supports --status"
   CFG_DIR="$CFG_DIR/profiles/$ARTIFACT_SFTP_PROFILE"
   CONFIG="$CFG_DIR/config"
 fi
@@ -101,6 +101,7 @@ _config_shape_valid() {
         ;;
       KNOWN_HOSTS)
         [ -n "${ARTIFACT_SFTP_PROFILE:-}" ] && _shell_safe "$value" || return 1
+        case "$value" in /*) ;; *) return 1 ;; esac
         KNOWN=$value
         ;;
       *) return 1 ;;

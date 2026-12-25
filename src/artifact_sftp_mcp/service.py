@@ -1310,6 +1310,9 @@ class ArtifactSftpService:
                 "Stop; the MCP owner must repair the per-project binding out of band (docs/setup.md).",
             )
 
+        # Directory identity is the resolved one: a symlinked spelling of a
+        # bound project (or a subdirectory of one) must not read as unbound.
+        project = project.resolve()
         root = Path.home() / ".config/artifact-sftp"
         try:
             info = (root / "projects").lstat()
@@ -1347,24 +1350,37 @@ class ArtifactSftpService:
             except OSError:
                 # It may be the current project under another path, so never skip it.
                 return broken(f"The directory on project binding line {number} could not be checked.")
+            if not stat.S_ISDIR(found.st_mode):
+                return broken(f"Project binding line {number} does not name a directory.")
             if bindings.setdefault((found.st_dev, found.st_ino), name) != name:
                 return broken(f"Project binding line {number} binds a directory to a second profile.")
 
-        def covering(directory: Path) -> list[tuple[int, int]]:
-            """Bound directories at or above this one, deepest first."""
+        def covering(directory: Path) -> list[tuple[int, int]] | None:
+            """Bound directories at or above this one, deepest first.
+
+            An ancestor that exists but cannot be checked (permission denied,
+            symlink loop) may be the bound one: fail closed, never skip it.
+            """
+
             keys = []
             for candidate in (directory, *directory.parents):
                 try:
                     found = os.stat(candidate)
-                except OSError:
+                except (FileNotFoundError, NotADirectoryError):
                     continue
+                except OSError:
+                    return None
                 if (found.st_dev, found.st_ino) in bindings:
                     keys.append((found.st_dev, found.st_ino))
             return keys
 
         bound = covering(project)
+        if bound is None:
+            return broken("A directory above this project could not be checked.")
         main, linked = self._main_checkout(project)
         mapped = covering(main) if main is not None else []
+        if mapped is None:
+            return broken("A directory above this project's main checkout could not be checked.")
         # A worktree nested in its main checkout may map to a deeper binding there.
         if mapped and (not bound or bound[0] in mapped):
             if linked:
@@ -1383,12 +1399,17 @@ class ArtifactSftpService:
         try:
             unsafe = any(path.is_symlink() for path in (config, *config.parents[:2]))
             info = config.lstat()
+            directory = config.parent.lstat()
         except OSError:
             return broken(f"Profile {profile} is bound to this project but its config is missing or unreadable.")
+        if unsafe or not stat.S_ISDIR(directory.st_mode):
+            return broken(f"Profile {profile} directory must be a real directory, not reached through a symlink.")
+        if os.name != "nt" and stat.S_IMODE(directory.st_mode) != 0o700:
+            return broken(f"Profile {profile} directory must be mode 0700.")
         if unsafe or not stat.S_ISREG(info.st_mode):
             return broken(f"Profile {profile} config must be a regular file, not reached through a symlink.")
         if os.name != "nt" and stat.S_IMODE(info.st_mode) not in (0o600, 0o400):
-            return broken(f"Profile {profile} config must be mode 0600.")
+            return broken(f"Profile {profile} config must be mode 0600 or 0400.")
         return profile
 
     @staticmethod
@@ -1423,7 +1444,7 @@ class ArtifactSftpService:
                 try:
                     back = admin / (admin / "gitdir").read_text(encoding="utf-8").rstrip("\r\n")
                     linked = back.name == ".git" and os.path.samefile(back.parent, top)
-                except OSError:
+                except (OSError, UnicodeDecodeError):
                     linked = False
                 return main, linked
             except (OSError, ValueError, RuntimeError):  # RuntimeError: symlink loop before Python 3.13
