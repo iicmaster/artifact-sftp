@@ -1397,16 +1397,16 @@ class ArtifactSftpService:
 
         config = root / "profiles" / profile / "config"
         try:
-            unsafe = any(path.is_symlink() for path in (config, *config.parents[:2]))
+            dir_unsafe = any(path.is_symlink() for path in config.parents[:2])
             info = config.lstat()
             directory = config.parent.lstat()
         except OSError:
             return broken(f"Profile {profile} is bound to this project but its config is missing or unreadable.")
-        if unsafe or not stat.S_ISDIR(directory.st_mode):
+        if dir_unsafe or not stat.S_ISDIR(directory.st_mode):
             return broken(f"Profile {profile} directory must be a real directory, not reached through a symlink.")
         if os.name != "nt" and stat.S_IMODE(directory.st_mode) != 0o700:
             return broken(f"Profile {profile} directory must be mode 0700.")
-        if unsafe or not stat.S_ISREG(info.st_mode):
+        if config.is_symlink() or not stat.S_ISREG(info.st_mode):
             return broken(f"Profile {profile} config must be a regular file, not reached through a symlink.")
         if os.name != "nt" and stat.S_IMODE(info.st_mode) not in (0o600, 0o400):
             return broken(f"Profile {profile} config must be mode 0600 or 0400.")
@@ -1444,7 +1444,7 @@ class ArtifactSftpService:
                 try:
                     back = admin / (admin / "gitdir").read_text(encoding="utf-8").rstrip("\r\n")
                     linked = back.name == ".git" and os.path.samefile(back.parent, top)
-                except (OSError, UnicodeDecodeError):
+                except (OSError, ValueError):  # ValueError: UnicodeDecodeError, NUL byte
                     linked = False
                 return main, linked
             except (OSError, ValueError, RuntimeError):  # RuntimeError: symlink loop before Python 3.13

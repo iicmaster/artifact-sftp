@@ -198,7 +198,12 @@ class ResolutionTests(ProfileCase):
             real = config.with_name("real")
             config.rename(real)
             config.symlink_to(real)
-            self.assertEqual(self.resolve(self.project), broken)
+            response = ArtifactSftpService(plugin_root=ROOT, start_cwd=self.project)._config_profile(
+                self.project, "publish"
+            )
+            self.assertTrue(isinstance(response, service_module.ServiceResponse))
+            self.assertIn("config", response.output.error.message)
+            self.assertNotIn("directory", response.output.error.message)
             config.unlink()
         with self.subTest("config missing"):
             runner = RecordingRunner()
@@ -346,6 +351,11 @@ class WorktreeTests(ProfileCase):
         self.git(moved, "worktree", "repair")
         self.assertEqual(self.resolve(moved), "alpha")
 
+    def test_a_worktree_record_with_a_nul_byte_fails_closed(self) -> None:
+        admin = self.project / ".git/worktrees/elsewhere"
+        (admin / "gitdir").write_bytes(b"/x\x00/.git")
+        self.assertEqual(self.resolve(self.worktree), "error:config_profile_worktree_stale")
+
     def test_unreadable_worktree_record_fails_closed(self) -> None:
         admin = self.project / ".git/worktrees/elsewhere"
         (admin / "gitdir").write_bytes(b"\xff\xfe")
@@ -427,6 +437,26 @@ class ScriptTests(ProfileCase):
         self.assertIn(invalid, self.run_script("bash", SCRIPTS / "setup.sh", "--status").stdout)
         bound = self.run_script("bash", SCRIPTS / "setup.sh", "--status", profile="alpha")
         self.assertIn(invalid, bound.stdout)
+
+    def test_sftp_profile_reads_its_known_hosts_path(self) -> None:
+        kh = self.base / "profile_known_hosts"
+        kh.write_text("not a key\n", encoding="utf-8")
+        kh.chmod(0o600)
+        text = (
+            "STORAGE_DRIVER=sftp\nSFTP_HOST=a.invalid\nSFTP_USER=u\nSFTP_PORT=22\n"
+            "REMOTE_DIR=/files\nPUBLIC_BASE_URL=https://a.invalid\nDEFAULT_TOOL=claude\n"
+            "SFTP_PASS=fake\n"  # pragma: allowlist secret
+            f"KNOWN_HOSTS={kh}\n"
+        )
+        self.write_config("alpha", text)
+        stdout = self.run_script("bash", SCRIPTS / "setup.sh", "--status", profile="alpha").stdout
+        self.assertIn("known_hosts: malformed key data", stdout)
+
+    def test_a_profile_config_may_be_read_only(self) -> None:
+        config = self.write_config("alpha")
+        config.chmod(0o400)
+        stdout = self.run_script("bash", SCRIPTS / "setup.sh", "--status", profile="alpha").stdout
+        self.assertIn("config: present (mode 400)", stdout)
 
     def test_setup_under_a_profile_takes_only_status(self) -> None:
         self.write_config("alpha")
